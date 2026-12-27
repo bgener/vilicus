@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 
 /// Exact names of the inherited session markers and the helper's own variables.
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 16] = [
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -29,6 +29,8 @@ const NAMES: [&str; 15] = [
     "VILICUS_CODEX_SHELL",
     "VILICUS_HOOKS",
     "VILICUS_SPOOL",
+    // The skill file a managed Codex session's hook announces (`skill`).
+    "VILICUS_SKILL",
 ];
 
 /// Prefixes of per-session marker families (child-session data, the parent's messaging channel).
@@ -74,6 +76,7 @@ mod tests {
             "VILICUS_PROVIDER",
             "VILICUS_CODEX_SHELL",
             "vilicus_spool",
+            "VILICUS_SKILL",
         ] {
             assert!(is_private(name), "{name}");
         }

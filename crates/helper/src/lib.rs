@@ -38,6 +38,7 @@ pub mod server;
 pub mod session;
 pub mod shell;
 pub mod signal;
+pub mod skill;
 mod terminal_file;
 #[cfg(windows)]
 pub mod tray;

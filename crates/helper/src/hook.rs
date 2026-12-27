@@ -70,6 +70,8 @@ pub struct HookEnv {
     pub pipe: Option<String>,
     pub spool: Option<PathBuf>,
     pub diagnostics: Option<PathBuf>,
+    /// The skill file to announce to a Codex session (`skill`).
+    pub skill: Option<PathBuf>,
 }
 
 impl HookEnv {
@@ -82,13 +84,15 @@ impl HookEnv {
         }
     }
 
-    /// Reads `VILICUS_SESSION`, `VILICUS_HOOKS` and `VILICUS_SPOOL`.
+    /// Reads `VILICUS_SESSION`, `VILICUS_HOOKS`, `VILICUS_SPOOL`, `VILICUS_DIAGNOSTICS` and
+    /// `VILICUS_SKILL`.
     pub fn from_env() -> HookEnv {
         HookEnv {
             session: std::env::var("VILICUS_SESSION").ok(),
             pipe: std::env::var("VILICUS_HOOKS").ok(),
             spool: std::env::var_os("VILICUS_SPOOL").map(PathBuf::from),
             diagnostics: std::env::var_os("VILICUS_DIAGNOSTICS").map(PathBuf::from),
+            skill: std::env::var_os(crate::skill::SKILL_VAR).map(PathBuf::from),
         }
     }
 }
@@ -176,13 +180,19 @@ fn forward(
                 })?
                 .into();
         }
-        if event["hook_event_name"] == "SessionStart"
-            && let Some(spool) = &env.spool
-            && let Some(context) = crate::controllers::codex_context(spool, session)
-        {
-            response = Some(serde_json::json!({"hookSpecificOutput": {
-                "hookEventName":"SessionStart", "additionalContext":context
-            }}));
+        if event["hook_event_name"] == "SessionStart" {
+            let role = (env.spool.as_deref())
+                .and_then(|spool| crate::controllers::codex_context(spool, session));
+            let skill = env.skill.as_deref().and_then(crate::skill::announcement);
+            if skill.is_some() {
+                env.trace("skill_announced", None);
+            }
+            let context: Vec<String> = role.into_iter().chain(skill).collect();
+            if !context.is_empty() {
+                response = Some(serde_json::json!({"hookSpecificOutput": {
+                    "hookEventName":"SessionStart", "additionalContext":context.join("\n")
+                }}));
+            }
         }
         process
     } else {

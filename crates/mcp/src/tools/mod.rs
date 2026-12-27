@@ -473,6 +473,11 @@ fn post_kind(kind: &str) -> Result<FeedKind, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use vilicus_client::ClaudeRole;
+    use vilicus_helper::skill;
+
     use super::*;
 
     #[test]
@@ -555,5 +560,30 @@ mod tests {
         assert!(has(&Role::Root, "list_projects"));
         assert!(has(&Role::Root, "list_sessions"));
         assert!(!has(&Role::Project("Acme".into()), "list_projects"));
+    }
+
+    fn names(role: &Role) -> BTreeSet<String> {
+        (list(role).iter())
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn each_roles_skill_names_exactly_its_own_tools() {
+        let roles = [
+            (Role::Worker, ClaudeRole::Worker),
+            (Role::Project("Acme".into()), ClaudeRole::Controller),
+            (Role::Root, ClaudeRole::Root),
+        ];
+        let every: BTreeSet<String> = roles.iter().flat_map(|(role, _)| names(role)).collect();
+        for (role, managed) in roles {
+            let text = skill::text(managed).unwrap();
+            // Every second part is code: `name`, or a longer sample that isn't a tool.
+            let named: BTreeSet<String> = (text.split('`').skip(1).step_by(2))
+                .filter(|code| every.contains(*code))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(named, names(&role), "{managed:?}");
+        }
     }
 }

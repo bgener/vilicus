@@ -1875,6 +1875,25 @@ impl Hub {
                         id,
                     )?);
                 }
+                // Only the sessions that have the MCP tools: controllers and project workers.
+                if role != ClaudeRole::Worker || start.project.is_some() {
+                    match crate::skill::prepare(&sessions.cfg.dir, role) {
+                        // First: options that take several values may follow.
+                        Ok(Some(skill)) if provider == AgentProvider::Claude => {
+                            let plugin = skill.plugin.to_string_lossy().into_owned();
+                            extras.splice(0..0, ["--plugin-dir".to_owned(), plugin]);
+                        }
+                        Ok(Some(skill)) => env.push((
+                            crate::skill::SKILL_VAR.into(),
+                            Some(skill.file.to_string_lossy().into_owned()),
+                        )),
+                        Ok(None) => {}
+                        // The agent works without it.
+                        Err(e) => log::line(format!(
+                            "can't write the Vilicus skill, the session starts without it: {e}"
+                        )),
+                    }
+                }
                 if let Some(conversation) = resume {
                     extras.push(
                         match provider {
@@ -3210,6 +3229,7 @@ mod tests {
                 session: Some(id.to_string()),
                 pipe: Some(cfg.hooks_pipe.clone()),
                 spool: Some(cfg.spool_dir()),
+                ..HookEnv::default()
             };
             run_hook(
                 Cursor::new(event.as_bytes().to_vec()),

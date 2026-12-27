@@ -1,10 +1,10 @@
 //! A fake `claude` for tests; never shipped (`build-release.ps1` builds `-p vilicus` only).
 //!
 //! It takes Claude Code's own flags (`--dangerously-skip-permissions`, `--settings <file>`,
-//! `--append-system-prompt-file <file>`, `--mcp-config <file>`) and runs the hooks of the
-//! `--settings` file as Claude Code does: each command with its arguments, the event's JSON
-//! (`session_id`, `transcript_path`, `cwd`, `hook_event_name` and the event's own fields) on
-//! its stdin, waiting for it to end.
+//! `--append-system-prompt-file <file>`, `--mcp-config <file>`, `--plugin-dir <dir>`) and runs
+//! the hooks of the `--settings` file as Claude Code does: each command with its arguments, the
+//! event's JSON (`session_id`, `transcript_path`, `cwd`, `hook_event_name` and the event's own
+//! fields) on its stdin, waiting for it to end.
 //!
 //! Input is raw (no line input, no echo, virtual-terminal input), with bracketed paste on as
 //! Claude has it: the paste markers are removed, line breaks kept as `\n`, and Enter outside a
@@ -29,7 +29,8 @@
 //!   `background_tasks`, as Claude Code does; `n` ms later the task's `<task-notification>` is
 //!   submitted as the next prompt, and that turn's Stop lists none;
 //! - `--fake-log <file>`: append a line per argument (`arg: <arg>`), per prompt (`prompt:
-//!   <text, \n as ⏎>`) and per Esc (`interrupted`).
+//!   <text, \n as ⏎>`), per Esc (`interrupted`) and per answer of a Codex SessionStart hook
+//!   (`start: <json>`).
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -102,7 +103,9 @@ mod fake {
                 "-c" => o.codex_hooks.push(value()),
                 "--settings" => o.settings = Some(value().into()),
                 // Taken, as Claude Code does; nothing to do with them here.
-                "--append-system-prompt-file" | "--mcp-config" => drop(value()),
+                "--append-system-prompt-file" | "--mcp-config" | "--plugin-dir" => {
+                    drop(value());
+                }
                 "--fake-trust" => o.trust = true,
                 "--fake-reply" => o.reply = Some(value()),
                 "--fake-work-ms" => o.work = value().parse().ok(),
@@ -142,6 +145,7 @@ mod fake {
             log.line(&format!("arg: {arg}"));
         }
         let mut hooks = Hooks::load(o.settings.as_deref());
+        hooks.log = Log(o.log.clone());
         for cfg in &o.codex_hooks {
             hooks.add_codex_hook(cfg);
         }
@@ -311,6 +315,7 @@ mod fake {
         transcript: String,
         cwd: String,
         turn: std::cell::Cell<u32>,
+        log: Log,
     }
 
     impl Hooks {
@@ -345,6 +350,7 @@ mod fake {
                 session,
                 cwd,
                 turn: std::cell::Cell::new(0),
+                log: Log(None),
             }
         }
 
@@ -401,18 +407,28 @@ mod fake {
                 }
             }
             let text = json.to_string();
+            let starts = codex && event == "SessionStart";
             for (command, args) in commands {
                 let child = Command::new(command)
                     .args(args)
                     .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
+                    .stdout(if starts {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    })
                     .stderr(Stdio::null())
                     .spawn();
                 if let Ok(mut child) = child {
                     if let Some(mut stdin) = child.stdin.take() {
                         let _ = stdin.write_all(text.as_bytes());
                     }
-                    let _ = child.wait();
+                    if let Ok(done) = child.wait_with_output()
+                        && starts
+                    {
+                        let answer = String::from_utf8_lossy(&done.stdout);
+                        self.log.line(&format!("start: {}", answer.trim()));
+                    }
                 }
             }
         }
