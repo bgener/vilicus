@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/zbus"]
 resolver = "3"
 members = ["crates/protocol", "crates/term", "crates/helper", "crates/client", "crates/app", "crates/build", "crates/secure", "crates/mcp", "crates/web", "crates/release"]
 
@@ -25,3 +26,7 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-g
 # Dependencies (vt100, serde, tungstenite, ...) are hot paths even in development builds.
 [profile.dev.package."*"]
 opt-level = 3
+
+[patch.crates-io]
+# AccessKit still needs the 5.x API. See vendor/zbus/VILICUS.md for the backport.
+zbus = { path = "vendor/zbus" }

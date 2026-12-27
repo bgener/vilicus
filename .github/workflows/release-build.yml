@@ -74,9 +74,10 @@ jobs:
           if ($IsWindows) {
             Compress-Archive -Path "$stage/*" -DestinationPath "$base.zip"
           } else {
+            Copy-Item vendor/zbus/LICENSE (Join-Path $stage.FullName zbus-LICENSE.txt)
             chmod +x (Join-Path $stage.FullName vilicus)
             if ($LASTEXITCODE) { throw 'Could not set executable mode' }
-            tar -czf "$base.tar.gz" -C $stage.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt
+            tar -czf "$base.tar.gz" -C $stage.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt zbus-LICENSE.txt
             if ($LASTEXITCODE) { throw 'tar failed' }
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -193,7 +194,7 @@ jobs:
             Compress-Archive -Path vilicus-release.json -DestinationPath "packages/vilicus-$id-$platform.zip" -Update
           }
           Copy-Item vilicus-release.json $linux.FullName
-          tar -czf "packages/vilicus-$id-linux-x64.tar.gz" -C $linux.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt vilicus-release.json
+          tar -czf "packages/vilicus-$id-linux-x64.tar.gz" -C $linux.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt zbus-LICENSE.txt vilicus-release.json
           if ($LASTEXITCODE) { throw 'tar failed' }
           Copy-Item vilicus-release.json packages/
           ./scripts/sign-macos.ps1 -Build $id -Packages packages -Tool ./target/release/vilicus-release
