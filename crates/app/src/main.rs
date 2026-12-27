@@ -281,6 +281,9 @@ fn run_window() -> eframe::Result<()> {
         // Can't tell: better a second window than none.
         Err(_) => None,
     };
+    // Capture the original name before an update can replace the running image.
+    #[cfg(target_os = "macos")]
+    let _ = app::installed_path();
     let launch = prepare_background();
     let quitting = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(Mutex::new(None));

@@ -32,7 +32,8 @@ The [crate map and build notes](../CLAUDE.md) describe the workspace, and the [t
 ## Building release archives
 
 The **Checked release archives** GitHub Actions workflow builds Windows x64, Windows ARM64
-and Linux x64. Run it manually to prepare preview archives. A tag named
+and Linux x64, plus macOS ARM64 and x64. Run it manually to prepare preview archives.
+For [offline Mac signing](signed-updates.md#macos), set the published build ID. A tag named
 `build-YYYYMMDDTHHMMSSZ-<commit>` builds archives with that updater ID and the published
 flag. The workflow checks that the tag identifies the checked-out commit. Each job stages the
 checked executable and the three license notices and uploads its archive as a workflow artifact.

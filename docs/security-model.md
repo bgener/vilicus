@@ -40,7 +40,7 @@ Notes:
 
 ## Updates (Windows)
 
-Each Windows background part checks the latest published release of `drussilla/vilicus` over
+Each Windows and published macOS background part checks the latest published release of `drussilla/vilicus` over
 HTTPS. These requests use no GitHub credentials. GitHub and its asset servers can see the
 requesting IP address and the requested asset, including the architecture for a ZIP download.
 The helper rejects executable transfers from windows and network members.
@@ -50,6 +50,11 @@ The running build uses its compiled-in publisher keys to verify the
 size, SHA-256, processor type, build ID and published mark before installation. Only newer
 builds qualify, and a build that failed here is skipped. Existing older helpers retain their
 previous update behavior until replaced.
+
+On macOS, the publisher signs a [separate manifest](signed-updates.md#macos).
+The updater checks the native code signature as well. An ad-hoc code signature
+provides no Apple-verified publisher identity. Only the compiled-in Vilicus keys
+can authorize an automatic update.
 
 ## Agents run with your permissions
 

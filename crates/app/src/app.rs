@@ -15,10 +15,9 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 use vilicus_build::Build;
-use vilicus_client::{
-    Client, ConnState, SessionInfo, SessionStatus, UPDATE_MAX_SIZE, Uuid, machines::MachineList,
-    update::is_local_drive,
-};
+use vilicus_client::{Client, ConnState, SessionInfo, SessionStatus, Uuid, machines::MachineList};
+#[cfg(not(target_os = "macos"))]
+use vilicus_client::{UPDATE_MAX_SIZE, update::is_local_drive};
 use vilicus_helper::signal::{Signal, Waiter};
 use vilicus_term::Screen;
 
@@ -51,6 +50,19 @@ pub fn computer_name() -> String {
     vilicus_helper::hostname_or("")
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_path() -> Option<&'static Path> {
+    static INSTALLED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| std::env::current_exe().ok()?.canonicalize().ok())
+        .as_deref()
+}
+
+#[cfg(target_os = "macos")]
+fn is_local_drive(path: &Path) -> bool {
+    installed_path() == Some(path)
+}
+
 /// The exe to restart into: the local machine's, when this window has a build and the local
 /// background part runs a newer one from a local drive. A development window (no build) never
 /// asks. Before it is started, [`restart_checked`] asks the file itself.
@@ -64,7 +76,7 @@ pub fn restart_target(window: Option<&Build>, machines: &[MachineView]) -> Optio
         .filter(|exe| is_local_drive(exe))
 }
 
-/// Whether Restart may start `exe`: a file on a local drive, of at most [`UPDATE_MAX_SIZE`]
+/// Whether Restart may start `exe`: a file on a local drive, of at most `UPDATE_MAX_SIZE`
 /// bytes, whose stamp carries a build newer than the window's. "Local" and the path come from
 /// whichever helper claims this computer's name, so the file is checked, not its word.
 /// Blocking: reads the file.
@@ -72,9 +84,14 @@ pub fn restart_checked(window: &Build, exe: &Path) -> bool {
     if !is_local_drive(exe) {
         return false;
     }
-    let fits = std::fs::metadata(exe).is_ok_and(|m| m.is_file() && m.len() <= UPDATE_MAX_SIZE);
-    fits && vilicus_build::read_file(exe)
-        .is_ok_and(|info| info.build.is_some_and(|build| build.id > window.id))
+    #[cfg(target_os = "macos")]
+    return vilicus_helper::update::macos::restart_verified(exe, window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let fits = std::fs::metadata(exe).is_ok_and(|m| m.is_file() && m.len() <= UPDATE_MAX_SIZE);
+        fits && vilicus_build::read_file(exe)
+            .is_ok_and(|info| info.build.is_some_and(|build| build.id > window.id))
+    }
 }
 
 /// The task form's last command per project key.

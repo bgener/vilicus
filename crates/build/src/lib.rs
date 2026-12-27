@@ -210,6 +210,21 @@ pub fn read_bytes(bytes: &[u8]) -> Result<FileInfo, String> {
     })
 }
 
+/// CPU of a thin, little-endian 64-bit Mach-O executable. Keep PE detection
+/// separate so one platform's installer never accepts the other's file type.
+pub fn macho_arch(path: &Path) -> io::Result<Option<Arch>> {
+    let mut header = [0; 32];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    if header[..4] != 0xfeed_facfu32.to_le_bytes() || header[12..16] != 2u32.to_le_bytes() {
+        return Ok(None);
+    }
+    Ok(match u32::from_le_bytes(header[4..8].try_into().unwrap()) {
+        0x0100_000c => Some(Arch::Arm64),
+        0x0100_0007 => Some(Arch::X64),
+        _ => None,
+    })
+}
+
 /// The machine field of a PE file: `e_lfanew` at 0x3C, then `PE\0\0`, then the machine.
 fn pe_machine(bytes: &[u8]) -> Option<u16> {
     let lfanew = u32::from_le_bytes(bytes.get(0x3C..0x40)?.try_into().ok()?) as usize;
