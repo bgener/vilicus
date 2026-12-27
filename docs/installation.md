@@ -7,7 +7,7 @@ and [check for updates](#updates). Hiding names leaves terminal output visible.
 
 ## Download
 
-Get the archive for Windows x64, Windows ARM64 or Linux x64 (glibc 2.30 or newer) from the
+Get the archive for Windows or macOS (x64 or ARM64), or Linux x64 (glibc 2.30 or newer), from the
 [latest release](https://github.com/drussilla/vilicus/releases/latest). Extract it to a
 permanent folder you can write to, then run `vilicus.exe` or `./vilicus`. The sections below also
 cover building from source.
@@ -43,12 +43,23 @@ on PATH. Set `VILICUS_TERMINAL` to an executable name or absolute path to overri
 **Find machines** uses LAN broadcasts and, on Linux, also probes known LAN neighbors
 directly. It checks your helper's port and the default port (7777). For a machine across a VPN or subnet, or one listening on a different
 port, use **Join by address** with that machine's IP and port, then compare the codes in both
-windows. Linux builds are updated manually. The tray and automatic binary updater are Windows features.
+windows. Linux builds are updated manually. The tray is a Windows feature.
 
 ## macOS desktop
 
-Prebuilt macOS archives aren't published yet. Build the native executable with the Xcode Command
-Line Tools (`xcode-select --install`) and a current Rust toolchain (`rustup`):
+Choose the `macos-arm64.zip` suffix for Apple silicon or `macos-x64.zip` for Intel.
+Extract the ZIP into a dedicated folder such as `~/Applications/Vilicus` that you own
+and only you can write to. Keep the executable and `vilicus-release-macos.json` together.
+In Terminal, change to that folder and run `./vilicus`. The same executable opens the
+desktop window and accepts CLI commands. You can add the folder to your PATH.
+
+Check the SHA-256 sum against the release. Each Mac executable is covered by the
+[Vilicus publisher signature](signed-updates.md#macos). Releases without an Apple
+Developer ID use ad-hoc code signing and macOS may block the first launch.
+Check the release notes for notarization status. Leave Gatekeeper enabled.
+
+If a release predates the Mac archives, or you prefer a source build, install the Xcode
+Command Line Tools (`xcode-select --install`) and a current Rust toolchain (`rustup`):
 
 ```sh
 cargo build --locked --release -p vilicus
@@ -72,8 +83,9 @@ helper starts from `launchd`. In a local project's **⋯** menu, **Open in termi
 `Terminal.app` at the project folder (set `VILICUS_TERMINAL` to override).
 
 **Find machines** uses LAN broadcasts and known ARP neighbors; across a VPN or subnet, use
-**Join by address**. macOS builds are updated manually from source (no menu bar icon, signed
-bundle or automatic binary updater yet).
+**Join by address**. Source builds require manual updates. To switch to automatic updates,
+stop the source-built background process once, launch the published binary, and update your
+login setting if the installation path changed.
 
 ## Install on Windows
 
@@ -242,32 +254,36 @@ machines outside the network) are not, so rely on the VPN for those and keep tok
 ## Updates
 
 Choose **Settings → Check for updates** to verify the latest signed GitHub release manifest
-and compare its build ID with the running window. On Windows, **Install update** asks
+and compare its build ID with the running window. On Windows and macOS, **Install update** asks
 the background process to check again and apply an eligible update. Click **Restart**
-when the update is ready. On Linux and macOS, update manually from **GitHub Releases** or a fresh source build.
+when the update is ready. On Linux, update manually from **GitHub Releases** or a fresh source build.
 Development builds without an ID can look up the latest release and need a manual install.
 
-On Windows, each background part checks the [latest stable GitHub Release](https://github.com/drussilla/vilicus/releases/latest)
+On Windows and macOS, each background part checks the [latest stable GitHub Release](https://github.com/drussilla/vilicus/releases/latest)
 at startup and every six hours. It can update while the window is closed and the other machines
 are offline. Each PC needs HTTPS access to GitHub and its release asset servers. If a check or
 download fails, Vilicus logs the error and tries again at the next check.
 
 - **Eligibility** depends on the build ID shown when you hover over a machine in the sidebar.
   The background part skips older and equal builds and builds that failed on this PC.
-  Development builds without an ID (`cargo build`, `cargo run`) skip checks. Linux and macOS updates
+  Development builds without an ID (`cargo build`, `cargo run`) skip checks. Linux updates
   remain manual.
 - **Downloads** start with the [signed release manifest](signed-updates.md). After verifying
   the publisher's signature, Vilicus downloads the ZIP for its processor type and checks
   the executable against the manifest.
-- **Installation** starts after 30 seconds with no input to any session. The old exe stays
-  next to the new one as `vilicus-old-<time>.exe` until nothing runs from it any more.
+- **Installation** starts after 30 seconds with no input to any session. On Windows the old
+  exe stays next to the new one as `vilicus-old-<time>.exe` while it is in use.
+- **Mac installation** checks the code signature and runs the new binary's `build-info`
+  before replacing the file atomically. The background process restarts in place, keeping
+  its options. Session hosts stay alive. If the OS refuses to start the replacement, the old
+  binary is restored. The Windows ten-minute crash trial does not run on Mac.
 - **Upgrading from a version that relied on other machines** requires installing a release
   with GitHub checks on each PC once. Windows no longer send executables to connected machines.
 - **Options** given to `vilicus background` itself (`--listen`, `--shell`, `--token` or
   `VILICUS_TOKEN`) stay in force after an update and after a rollback.
 - **Restart:** when the background part on this PC runs a newer build than the window, the window
   shows `Vilicus was updated` with a **Restart** button; it closes and starts the new one.
-- **Trial and rollback:** the new background part has 10 minutes to prove itself. It must come up
+- **Windows trial and rollback:** the new background part has 10 minutes to prove itself. It must come up
   within 30 seconds and bring the sessions back. If it can't be started, ends or doesn't come up
   within those 30 seconds (whatever its exit code, 0 included), or exits with an error or crashes
   later in the trial, the old one is restored and started again, the new exe is renamed

@@ -136,6 +136,65 @@ fn publishing_signs_a_builds_files_and_verify_checks_them() {
 }
 
 #[test]
+fn macos_uses_a_separate_signed_manifest_and_checks_both_mach_architectures() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let secret = dir.join("signing.key");
+    let (ok, public) = tool(&["keygen", "--secret-out", s(&secret)]);
+    assert!(ok);
+    let keys = dir.join("keys");
+    fs::write(&keys, public).unwrap();
+    let manifest = dir.join(vilicus_release::MACOS_FILE_NAME);
+    let file = |arch: &str, cpu: u32| {
+        let path = dir.join(arch).join("vilicus");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let mut bytes = vec![0; 32];
+        bytes[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+        bytes.extend(format!("VILICUS-STAMP-v1|{BUILD}|1|END").as_bytes());
+        fs::write(&path, bytes).unwrap();
+        format!("macos/{arch}={}", s(&path))
+    };
+    let arm = file("arm64", 0x0100_000c);
+    let intel = file("x64", 0x0100_0007);
+    let sign = |a: &str, b: &str| {
+        tool(&[
+            "sign",
+            "--build",
+            BUILD,
+            "--key-file",
+            s(&secret),
+            "--out",
+            s(&manifest),
+            "--file",
+            a,
+            "--file",
+            b,
+        ])
+    };
+    assert!(!sign(&arm.replace("macos/arm64", "macos/x64"), &intel).0);
+    assert!(!sign(&arm, &intel.replace("macos/", "linux/")).0);
+    let (ok, msg) = sign(&arm, &intel);
+    assert!(ok, "{msg}");
+    let verify = || {
+        tool(&[
+            "verify",
+            s(&manifest),
+            "--keys",
+            s(&keys),
+            "--file",
+            &arm,
+            "--file",
+            &intel,
+        ])
+    };
+    assert!(verify().0);
+    fs::write(dir.join("x64/vilicus"), b"modified").unwrap();
+    assert!(!verify().0);
+}
+
+#[test]
 fn sign_refuses_files_that_are_not_the_published_build() {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("signing.key");
@@ -166,7 +225,7 @@ fn sign_refuses_files_that_are_not_the_published_build() {
             "unknown platform",
             0xAA64,
             format!("{BUILD}|1"),
-            "macos/arm64",
+            "other/arm64",
             "unknown operating system",
         ),
     ];

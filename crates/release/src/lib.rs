@@ -42,6 +42,9 @@ const KEY_PREFIX: &str = "ed25519:";
 /// The operating systems a manifest names.
 pub const WINDOWS: &str = "windows";
 pub const LINUX: &str = "linux";
+pub const MACOS: &str = "macos";
+/// Older readers reject unknown OS names anywhere in the signed payload.
+pub const MACOS_FILE_NAME: &str = "vilicus-release-macos.json";
 
 /// A public key that may sign release manifests.
 #[derive(Clone, PartialEq, Eq)]
@@ -174,7 +177,7 @@ impl Keys {
 /// One released file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
-    /// [`WINDOWS`] or [`LINUX`].
+    /// [`WINDOWS`], [`LINUX`] or [`MACOS`].
     pub os: String,
     /// `arm64` or `x64` ([`Arch::as_str`]).
     pub arch: String,
@@ -248,8 +251,14 @@ impl Manifest {
             return Err("the manifest names no file".to_owned());
         }
         for (i, f) in self.files.iter().enumerate() {
-            if f.os != WINDOWS && f.os != LINUX {
+            if f.os != WINDOWS && f.os != LINUX && f.os != MACOS {
                 return Err(format!("unknown operating system \"{}\"", f.os));
+            }
+            if (f.os == MACOS) != (self.files[0].os == MACOS) {
+                return Err("macOS needs its own release manifest".into());
+            }
+            if f.os == MACOS && f.name != "vilicus" {
+                return Err("expected the macOS executable vilicus".into());
             }
             if Arch::parse(&f.arch).is_none() {
                 return Err(format!("unknown processor type \"{}\"", f.arch));
@@ -583,7 +592,12 @@ pub mod testing {
                 .map(|(os, arch, size, sha256)| FileEntry {
                     os: (*os).to_owned(),
                     arch: arch.as_str().to_owned(),
-                    name: "vilicus.exe".to_owned(),
+                    name: if *os == MACOS {
+                        "vilicus"
+                    } else {
+                        "vilicus.exe"
+                    }
+                    .into(),
                     size: *size,
                     sha256: sha256.to_ascii_lowercase(),
                 })

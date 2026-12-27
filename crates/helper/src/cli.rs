@@ -465,7 +465,9 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
         };
         exe.as_ref().ok().map(|exe| update_config(exe, given))
     };
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    let update = exe.as_deref().ok().and_then(update::macos::configuration);
+    #[cfg(all(unix, not(target_os = "macos")))]
     let update = None;
     let claude = exe.as_ref().ok().and_then(|exe| claude_config(exe));
     let hosts = HostsConfig {
@@ -570,7 +572,7 @@ fn background(args: RunArgs, console: bool, start_web: StartWeb) -> anyhow::Resu
         {
             update::clean_dir(dir);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         update::start(hub.clone());
         desktop::spawn_monitor(hub.clone());
         // Blocks only until the icon is added.

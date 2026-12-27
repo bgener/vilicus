@@ -21,7 +21,7 @@ pub(super) struct Settings {
     web: web_ui::Controls,
     check: Option<mpsc::Receiver<Result<BuildId, String>>>,
     latest: Option<Result<BuildId, String>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     install: Option<Result<(), &'static str>>,
 }
 
@@ -257,7 +257,7 @@ impl Settings {
             Ok(_) => {
                 self.check = Some(rx);
                 self.latest = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     self.install = None;
                 }
@@ -293,10 +293,8 @@ impl Settings {
                     .size(12.0)
                     .color(LILAC),
             );
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "macos")) {
                 hint(ui, "Checks GitHub at startup and every six hours.");
-            } else if cfg!(target_os = "macos") {
-                hint(ui, "Download and install macOS updates manually.");
             } else {
                 hint(ui, "Download and install Linux updates manually.");
             }
@@ -316,7 +314,7 @@ impl Settings {
                 }
                 Ok(id) => {
                     ui.label(format!("Latest stable build  ·  {}", id.short()));
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if build.is_some() {
                         match self.install {
                             Some(Ok(())) => hint(
@@ -353,7 +351,7 @@ fn read_startup() -> Result<bool, String> {
     autostart::is_installed().map_err(|e| format!("Couldn’t read startup setting: {e}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn request_install(id: &BuildId) -> Result<(), &'static str> {
     use vilicus_helper::{config, signal};
     if update::read_failed(&config::config_dir().join("update-failed.toml"))
@@ -495,7 +493,10 @@ mod tests {
         assert!(!dev.contains_key("You’re up to date."));
         s.latest = Some(Ok(BuildId::parse("20261221T111143Z-a6cb32b").unwrap()));
         let newer = render(&mut s, Some(&build()), false);
-        assert_eq!(newer.contains_key("Install update"), cfg!(windows));
+        assert_eq!(
+            newer.contains_key("Install update"),
+            cfg!(any(windows, target_os = "macos"))
+        );
         let ready = render(&mut s, Some(&build()), true);
         assert!(ready.contains_key("Restart"));
         assert!(!ready.contains_key("Install update"));

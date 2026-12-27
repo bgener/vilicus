@@ -4,12 +4,22 @@ on:
   push:
     tags: ['build-*']
   workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Optional published build ID for offline signing (UTC timestamp-commit)'
+        type: string
+        required: false
+      macos_only:
+        description: 'Build only the two macOS archives'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   package:
+    if: ${{ !inputs.macos_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,13 +50,15 @@ jobs:
         shell: pwsh
         env:
           RUSTUP_TOOLCHAIN: stable
+          REQUESTED_BUILD: ${{ inputs.build_id }}
           RELEASE_TARGET: ${{ matrix.target }}
           RELEASE_PLATFORM: ${{ matrix.platform }}
         run: |
           $commit = (git rev-parse HEAD).Trim()
           $id = $commit.Substring(0, 7)
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            if ($env:GITHUB_REF_NAME -cnotmatch '^build-(\d{8}T\d{6}Z-([0-9a-f]{7,40}))$' -or !$commit.StartsWith($Matches[2])) {
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:REQUESTED_BUILD) { "build-$env:REQUESTED_BUILD" }
+          if ($tag) {
+            if ($tag -cnotmatch '^build-(\d{8}T\d{6}Z-([0-9a-f]{7,40}))$' -or !$commit.StartsWith($Matches[2])) {
               throw 'Build tag must contain the UTC build time and checked-out commit'
             }
             $id = $Matches[1]
@@ -75,12 +87,67 @@ jobs:
             vilicus-*-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
 
-  # Tag builds only: one release manifest for the three platforms, signed with the publisher key
+  # Cross-build Intel on the same Apple Silicon runner. No signing secret is
+  # available to cargo or to a manually dispatched build of a feature branch.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build and check both architectures
+        shell: pwsh
+        env:
+          REQUESTED_BUILD: ${{ inputs.build_id }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          $id = $commit.Substring(0, 7)
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:REQUESTED_BUILD) { "build-$env:REQUESTED_BUILD" }
+          if ($tag) {
+            if ($tag -cnotmatch '^build-(\d{8}T\d{6}Z-([0-9a-f]{7,40}))$' -or !$commit.StartsWith($Matches[2])) {
+              throw 'Invalid build ID or commit'
+            }
+            $id = $Matches[1]
+            $env:VILICUS_BUILD = $id
+            $env:VILICUS_PUBLISHED = '1'
+          }
+          "PACKAGE_ID=$id" >> $env:GITHUB_ENV
+          foreach ($arch in 'arm64', 'x64') {
+            $cpu = if ($arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
+            $binary = ./scripts/release-binary.ps1 -Target "$cpu-apple-darwin"
+            New-Item -ItemType Directory -Path "mac-$arch" | Out-Null
+            Copy-Item -LiteralPath $binary -Destination "mac-$arch/vilicus"
+          }
+      - name: Code sign and package
+        shell: bash
+        env:
+          APPLE_IDENTITY: ${{ vars.MACOS_DEVELOPER_ID }}
+          CERT_P12: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/build-')) && secrets.MACOS_CERT_P12 || '' }}
+          CERT_PASSWORD: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/build-')) && secrets.MACOS_CERT_PASSWORD || '' }}
+          NOTARY_KEY: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/build-')) && secrets.MACOS_NOTARY_KEY || '' }}
+          NOTARY_KEY_ID: ${{ vars.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ vars.MACOS_NOTARY_ISSUER }}
+        run: bash scripts/package-macos.sh
+      - name: Smoke test the signed native executable
+        run: |
+          ./mac-arm64/vilicus build-info
+          ./mac-arm64/vilicus --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos
+          path: vilicus-*-macos-*.zip
+          if-no-files-found: error
+
+  # Tag builds only: sign the original and separate Mac manifests with the publisher key
   # (the VILICUS_SIGNING_KEY secret, see docs/signed-updates.md), added to each archive and
   # uploaded beside them. Fails when the secret is missing or is not a key the build trusts.
   sign:
     if: github.ref_type == 'tag'
-    needs: package
+    needs: [package, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -129,6 +196,7 @@ jobs:
           tar -czf "packages/vilicus-$id-linux-x64.tar.gz" -C $linux.FullName vilicus LICENSE Cascadia-LICENSE.txt xterm-LICENSE.txt vilicus-release.json
           if ($LASTEXITCODE) { throw 'tar failed' }
           Copy-Item vilicus-release.json packages/
+          ./scripts/sign-macos.ps1 -Build $id -Packages packages -Tool ./target/release/vilicus-release
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: signed-release

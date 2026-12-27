@@ -25,7 +25,7 @@ pub enum Signal {
     /// A "needs you" notification was clicked: the window shows the feed. Only the window waits
     /// for it.
     ShowFeed,
-    /// Ask the existing Windows release worker to check now.
+    /// Ask the existing release worker to check now.
     CheckUpdates,
 }
 
@@ -241,6 +241,15 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{is_waited_for_named, raise_held_named, raise_named, request_check, reset_named};
+
+#[cfg(target_os = "macos")]
+pub fn request_check(prefix: &str) -> io::Result<()> {
+    // Unlike focus notifications, a missing update worker should be visible in Settings.
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.send_to(&[1], socket_path(prefix, Signal::CheckUpdates)?)?;
+    Ok(())
+}
 
 #[cfg(unix)]
 fn socket_path(prefix: &str, signal: Signal) -> io::Result<std::path::PathBuf> {

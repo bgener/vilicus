@@ -12,6 +12,47 @@ if ($steps.Count -ne 1 -or $steps[0] -notmatch '^name: Sign the release manifest
 if ($steps[0] -match '(?m)^\s*(\$\w+ = )?(cargo|rustup|rustc) ') { throw "The signing step runs $($Matches[2])" }
 'Release workflow check passed.'
 
+# The Mac packaging step can access Apple secrets only after cargo exits.
+$apple = @($workflow -split '(?m)^      - ' | Where-Object { $_ -match 'secrets\.MACOS_' })
+if ($apple.Count -ne 1 -or $apple[0] -notmatch '^name: Code sign and package' -or
+    $apple[0] -match '(cargo|rustup|rustc) ') { throw 'Unexpected Apple credential exposure' }
+
+# Exercise the offline packager with dummy ZIPs and a test signer. Updating the
+# ZIP must preserve executable mode and include exactly one copy of the manifest.
+$mac = [IO.Directory]::CreateTempSubdirectory('vilicus-mac-test-')
+try {
+    $id = '20261209T120000Z-abcdef1'
+    $tool = Join-Path $mac.FullName 'signer.ps1'
+    Set-Content $tool {
+        if ($args[0] -eq 'sign') {
+            if ($args -notcontains '--key-file') { throw 'No offline key specified' }
+            Set-Content $args[$args.IndexOf('--out') + 1] '{}'
+        } elseif ($args[0] -ne 'verify') { throw 'Unexpected signer command' }
+        exit 0
+    }
+    foreach ($arch in 'arm64', 'x64') {
+        $path = Join-Path $mac.FullName "vilicus-$id-macos-$arch.zip"
+        $zip = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in 'LICENSE','Cascadia-LICENSE.txt','xterm-LICENSE.txt','vilicus') {
+                $entry = $zip.CreateEntry($name)
+                $entry.ExternalAttributes = 0x81ed0000
+                $stream = $entry.Open()
+                try { $stream.Write([byte[]]::new(64), 0, 64) } finally { $stream.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    }
+    & (Join-Path $root 'scripts/sign-macos.ps1') -Build $id -Packages $mac.FullName -Tool $tool -SigningKeyFile 'test'
+    foreach ($archive in $mac.GetFiles('*.zip')) {
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
+        try {
+            if ($zip.Entries.Count -ne 5 -or !$zip.GetEntry('vilicus-release-macos.json') -or
+                $zip.GetEntry('vilicus').ExternalAttributes -ne 0x81ed0000) { throw 'Invalid signed Mac ZIP' }
+        } finally { $zip.Dispose() }
+    }
+    'macOS packaging checks passed.'
+} finally { $mac.Delete($true) }
+
 # build-release.ps1 only runs on Windows.
 if (!$IsWindows) { return }
 
