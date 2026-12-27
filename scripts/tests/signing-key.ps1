@@ -34,7 +34,7 @@ try {
         $path = Join-Path $mac.FullName "vilicus-$id-macos-$arch.zip"
         $zip = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
         try {
-            foreach ($name in 'LICENSE','Cascadia-LICENSE.txt','xterm-LICENSE.txt','vilicus') {
+            foreach ($name in 'vilicus','LICENSE','Cascadia-LICENSE.txt','xterm-LICENSE.txt') {
                 $entry = $zip.CreateEntry($name)
                 $entry.ExternalAttributes = 0x81ed0000
                 $stream = $entry.Open()
@@ -44,6 +44,12 @@ try {
     }
     & (Join-Path $root 'scripts/sign-macos.ps1') -Build $id -Packages $mac.FullName -Tool $tool -SigningKeyFile 'test'
     foreach ($archive in $mac.GetFiles('*.zip')) {
+        if ($IsWindows) {
+            $listing = tar -tvf $archive.FullName vilicus
+            if ($LASTEXITCODE -or $listing -notmatch '^-rwxr-xr-x ') {
+                throw 'Mac executable lost its Unix permissions after packaging on Windows'
+            }
+        }
         $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
         try {
             if ($zip.Entries.Count -ne 5 -or !$zip.GetEntry('vilicus-release-macos.json') -or

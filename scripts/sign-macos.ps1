@@ -8,6 +8,31 @@ param(
     [string]$SigningKeyFile
 )
 $ErrorActionPreference = 'Stop'
+# ZipArchive.Update on Windows rewrites the "version made by" OS to DOS,
+# even when it preserves 0755 in the external attributes. Unix extractors
+# then ignore the mode. These small, comment-free, non-ZIP64 packages always
+# put vilicus first. Validate that layout before restoring its Unix OS byte.
+function Set-MacExecutableOrigin([string]$Path) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $stream.Position = $stream.Length - 22
+        if ($reader.ReadUInt32() -ne 0x06054b50) { throw 'Unexpected ZIP end record' }
+        $stream.Position = $stream.Length - 6
+        $start = $reader.ReadUInt32()
+        $stream.Position = $start
+        if ($reader.ReadUInt32() -ne 0x02014b50) { throw 'Unexpected ZIP directory' }
+        $stream.Position = $start + 28
+        if ($reader.ReadUInt16() -ne 7) { throw 'Unexpected ZIP entry name length' }
+        $stream.Position = $start + 46
+        if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(7)) -cne 'vilicus') {
+            throw 'The first ZIP entry must be vilicus'
+        }
+        $stream.Position = $start + 5
+        $stream.WriteByte(3)
+    } finally { $stream.Dispose() }
+}
+
 $root = (Resolve-Path -LiteralPath $Packages).Path
 $toolPath = (Resolve-Path -LiteralPath $Tool).Path
 $manifest = Join-Path $root 'vilicus-release-macos.json'
@@ -27,7 +52,8 @@ try {
         $zip = [IO.Compression.ZipFile]::OpenRead($path)
         try {
             $expected = 'vilicus','LICENSE','Cascadia-LICENSE.txt','xterm-LICENSE.txt'
-            if (Compare-Object $expected $zip.Entries.FullName -CaseSensitive) {
+            if ($zip.Entries[0].FullName -cne 'vilicus' -or
+                (Compare-Object $expected $zip.Entries.FullName -CaseSensitive)) {
                 throw "Unexpected archive entries for $arch"
             }
             $entry = $zip.GetEntry('vilicus')
@@ -50,6 +76,7 @@ try {
         try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $manifest, 'vilicus-release-macos.json') | Out-Null
         } finally { $zip.Dispose() }
+        if ($IsWindows) { Set-MacExecutableOrigin $path }
     }
 } finally {
     $work.Delete($true)
