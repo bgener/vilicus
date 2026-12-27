@@ -580,3 +580,162 @@ fn reserved_task_names_are_refused() {
     })
     .unwrap();
 }
+
+/// The file of `role`'s skill under the claude folder of a hub in `dir`.
+fn skill_file(dir: &Path, role: &str) -> PathBuf {
+    (dir.join("claude").join("skills").join(role))
+        .join("skills")
+        .join(vilicus_helper::skill::NAME)
+        .join("SKILL.md")
+}
+
+/// A hub in `dir` with the project Acme in `<dir>\work`, and Codex as the fake too.
+fn acme_hub(dir: &Path) -> TestHub {
+    let cli = dir.join("codex.exe");
+    std::fs::copy(FAKE, &cli).unwrap();
+    let mut config = hub_config(dir);
+    config.claude.as_mut().unwrap().codex_exe = cli.display().to_string();
+    let hub = TestHub::new(config);
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    let project = ProjectInfo {
+        description: String::new(),
+        name: "Acme".into(),
+        folder: dir.join("work").display().to_string(),
+        color: "#7C6CF2".into(),
+        direnv: false,
+    };
+    hub.set_project(project, None).unwrap();
+    hub
+}
+
+/// The rest of the lines of the fake's log `file` that start with `prefix`.
+fn logged(file: &Path, prefix: &str) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix).map(str::to_owned))
+        .collect()
+}
+
+fn wait_logged(file: &Path, prefix: &str) -> Vec<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let found = logged(file, prefix);
+        if !found.is_empty() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "no {prefix:?} in the log");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_claude_project_worker_gets_the_skill_for_its_session_only() {
+    use vilicus_helper::skill;
+    let dir = tempfile::tempdir().unwrap();
+    // The project's own skill of the same name stays as it is.
+    let own = dir.path().join("work/.claude/skills").join(skill::NAME);
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("SKILL.md"), "the project's own").unwrap();
+    let hub = acme_hub(dir.path());
+    let log = dir.path().join("worker.log");
+    let mut request = claude(&format!("--model x {}", log_to(&log)));
+    request.project = Some("Acme".into());
+    request.task = Some("Task".into());
+    request.claude.as_mut().unwrap().skip_permissions = false;
+    request.claude.as_mut().unwrap().prompt = Some("go".into());
+    let id = hub.spawn(request).unwrap().id;
+    wait_logged(&log, "prompt: ");
+
+    let args = logged(&log, "arg: ");
+    let at = |flag: &str| args.iter().position(|a| a == flag);
+    let plugin = dir.path().join("claude").join("skills").join("worker");
+    let given = at("--plugin-dir").unwrap_or_else(|| panic!("{args:?}"));
+    assert_eq!(args[given + 1], plugin.to_string_lossy());
+    assert_eq!(args.iter().filter(|a| *a == "--plugin-dir").count(), 1);
+    // Before the options that take several values, and the user's own arguments last.
+    assert!(given < at("--mcp-config").unwrap() && at("--mcp-config") < at("--model"));
+    // Nothing else changes: no permission is given, no setting source is replaced.
+    for flag in [
+        "--dangerously-skip-permissions",
+        "--allowedTools",
+        "--setting-sources",
+    ] {
+        assert_eq!(at(flag), None, "{args:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(skill_file(dir.path(), "worker")).unwrap(),
+        skill::text(ClaudeRole::Worker).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(own.join("SKILL.md")).unwrap(),
+        "the project's own"
+    );
+    assert!(hub.list().iter().any(|s| s.id == id));
+
+    // A session outside a project has no MCP tools, so no skill either.
+    let log = dir.path().join("plain.log");
+    hub.spawn(claude(&log_to(&log))).unwrap();
+    let args = wait_logged(&log, "arg: ");
+    assert!(!args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
+}
+
+#[test]
+fn a_codex_project_worker_is_told_of_the_skill_at_its_start() {
+    use vilicus_protocol::AgentProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = acme_hub(dir.path());
+    let start = |project: Option<&str>, name: &str| {
+        let log = dir.path().join(name);
+        let mut request = claude(&format!("--fake-log \"{}\"", log.display()));
+        request.provider = AgentProvider::Codex;
+        request.project = project.map(str::to_owned);
+        request.task = project.map(|_| "Task".to_owned());
+        request.claude.as_mut().unwrap().skip_permissions = false;
+        request.claude.as_mut().unwrap().prompt = Some("go".into());
+        let id = hub.spawn(request).unwrap().id;
+        (id, wait_logged(&log, "start: "), logged(&log, "arg: "))
+    };
+    let (id, answers, args) = start(Some("Acme"), "worker.log");
+    let answer: serde_json::Value = serde_json::from_str(&answers[0]).unwrap();
+    let output = &answer["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "SessionStart");
+    let told = output["additionalContext"].as_str().unwrap();
+    let file = skill_file(dir.path(), "worker");
+    assert!(told.contains(vilicus_helper::skill::NAME), "{told}");
+    assert!(told.contains(&file.display().to_string()), "{told}");
+    assert!(file.is_file());
+    // The hook tells it: no option or configuration of the user's is touched.
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("skills") || a == "--plugin-dir")
+    );
+    assert!(
+        !args.iter().any(|a| a.starts_with("--dangerously")),
+        "{args:?}"
+    );
+    let trace = dir.path().join(format!("claude/diagnostics/{id}.jsonl"));
+    let trace = std::fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("skill_announced"), "{trace}");
+
+    let (_, answers, _) = start(None, "plain.log");
+    assert_eq!(answers, ["{}"]);
+}
+
+#[test]
+fn a_session_starts_without_the_skill_when_it_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = acme_hub(dir.path());
+    std::fs::create_dir_all(dir.path().join("claude")).unwrap();
+    std::fs::write(dir.path().join("claude/skills"), "in the way").unwrap();
+    let log = dir.path().join("worker.log");
+    let mut request = claude(&log_to(&log));
+    request.project = Some("Acme".into());
+    request.task = Some("Task".into());
+    request.claude.as_mut().unwrap().prompt = Some("go".into());
+    hub.spawn(request).unwrap();
+    assert_eq!(wait_logged(&log, "prompt: "), ["go"]);
+    let args = logged(&log, "arg: ");
+    assert!(!args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
+}

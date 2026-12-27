@@ -169,6 +169,25 @@ existing project start allowance and the provider's normal permission settings. 
 started by [schedules a worker creates or rewrites](controller-scheduler.md). The hierarchy
 governs Vilicus MCP calls. Shell commands still run with the session's configured OS permissions.
 
+### The Vilicus skill
+
+Agents that Vilicus starts with these tools also get a short skill, `using-vilicus-mcp`: which
+tool to pick, how to delegate and follow up, and the limits. Each role gets its own version,
+naming only the tools it has. There is nothing to install or turn on, and sessions already
+running get it when they are next started.
+
+- **Claude Code** loads it for that session only (`--plugin-dir`); it appears as
+  `vilicus-session:using-vilicus-mcp`.
+- **Codex** has no option for a single session's skills, so Vilicus's `SessionStart` hook tells
+  the session its name, what it is for and which file to read. It isn't in Codex's own skill
+  list, and it needs the Vilicus hooks to be [trusted](#codex-quick-start).
+
+The files are Vilicus's own, in `%LOCALAPPDATA%\vilicus\claude\skills\`, and are rewritten when
+a new build starts a session, so don't edit them. Your Claude and Codex settings, skills,
+plugins and permissions, and the project's own, stay as they are. Sessions outside a project
+don't have the tools and don't get the skill. If the files can't be written, the session starts
+without them and `helper.log` says why.
+
 A worker assigned to a [project automation](controller-scheduler.md#project-automations)
 can submit its watcher result with `complete_scan` or its stage report with `finish_step`.
 The controller host checks the worker identity and current assignment.

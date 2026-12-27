@@ -80,7 +80,7 @@ paths are shown; on Linux the same files live under `~/.config/vilicus` and
 | `%LOCALAPPDATA%\vilicus\web\` | Pairing card, the gateway's TLS key, enrolled devices | **Yes** |
 | `%APPDATA%\vilicus\projects.toml`, `controllers.toml` | Projects, folders, controller instructions and schedules | Your instructions |
 | `%LOCALAPPDATA%\vilicus\feed.json` | Needs-you entries, replies, summaries | May quote agent output |
-| `%LOCALAPPDATA%\vilicus\claude\` | Session records (command, arguments, labels, conversation ids), hook spool, allowances | Launch settings |
+| `%LOCALAPPDATA%\vilicus\claude\` | Session records (command, arguments, labels, conversation ids), hook spool, allowances, the skill given to agents | Launch settings |
 | `%LOCALAPPDATA%\vilicus\helper.log`, `actions\` | Log and action timings; the token is never written | Low |
 | `%APPDATA%\vilicus\data\app.ron` | Window layout and view preferences | No |
 
