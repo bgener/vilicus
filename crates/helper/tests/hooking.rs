@@ -57,8 +57,8 @@ fn env(session: Option<Uuid>, pipe: &str, spool: PathBuf) -> HookEnv {
     HookEnv {
         session: session.map(|s| s.to_string()),
         pipe: Some(pipe.to_owned()),
-        diagnostics: None,
         spool: Some(spool),
+        ..HookEnv::default()
     }
 }
 
@@ -156,8 +156,8 @@ fn run_hook_does_nothing_without_a_session_or_with_garbage() {
     let not_a_uuid = HookEnv {
         session: Some("nope".into()),
         pipe: Some(server.name.clone()),
-        diagnostics: None,
         spool: Some(spool.path().to_owned()),
+        ..HookEnv::default()
     };
     hook::run_hook(json(), not_a_uuid, Duration::from_secs(1));
     assert!(server.frames.lock().unwrap().is_empty());
