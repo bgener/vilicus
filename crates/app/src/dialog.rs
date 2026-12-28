@@ -247,11 +247,11 @@ fn footer_id(id: &'static str) -> Id {
 
 /// The scrolling part between the title and the `footer`. It takes what room those leave in
 /// the window; with `fill` always all of it, so that the dialog keeps its size from one tab to
-/// the next. `salt`: what it shows now, which has its own scroll position.
+/// the next. `shows`: what it shows now, which has its own scroll position.
 pub fn body<R>(
     ui: &mut Ui,
     id: &'static str,
-    salt: impl Hash + std::fmt::Debug,
+    shows: impl Hash + std::fmt::Debug,
     fill: bool,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
@@ -260,7 +260,7 @@ pub fn body<R>(
     let footer: f32 = ui.data(|d| d.get_temp(footer_id(id))).unwrap_or(60.0);
     let room = (bottom - ui.cursor().top() - footer).max(48.0);
     ScrollArea::vertical()
-        .id_salt((id, salt))
+        .id_salt((id, shows))
         .max_height(room)
         .min_scrolled_height(room.min(64.0))
         .auto_shrink([false, !fill])
@@ -355,10 +355,11 @@ pub fn line(text: TextEdit<'_>) -> TextEdit<'_> {
 }
 
 /// A box for long text: it grows with the text up to `max_height` (less in a low window), then
-/// scrolls inside. `add` adds the text field, made with `multiline`.
+/// scrolls inside. `scroll_id` tells its scroll position from those of other boxes in `ui`.
+/// `add` adds the text field, made with `multiline`.
 pub fn long_text(
     ui: &mut Ui,
-    salt: &'static str,
+    scroll_id: &'static str,
     max_height: f32,
     add: impl FnOnce(&mut Ui) -> Response,
 ) -> Response {
@@ -370,7 +371,7 @@ pub fn long_text(
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ScrollArea::vertical()
-                .id_salt(salt)
+                .id_salt(scroll_id)
                 .max_height(max_height)
                 .auto_shrink([false, true])
                 .show(ui, add)

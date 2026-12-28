@@ -2723,6 +2723,61 @@ mod tests {
         }
     }
 
+    /// Two schedules' prompts are drawn at the same place: neither the scroll position nor what
+    /// Ctrl+Z brings back may go from one to the other.
+    #[test]
+    fn each_schedules_prompt_keeps_its_own_scrolling_and_undo() {
+        let first = "Review the open pull requests.\n".repeat(100);
+        let second = "Read the overnight logs.\n".repeat(100);
+        let (machines, mut form) = with_schedules(&[&first, &second]);
+        let window = Window::new(900.0, 700.0, 1.0);
+        form.tab = Tab::Schedules;
+        let open = |form: &mut ProjectForm, n: u128, events| {
+            form.controller.as_mut().unwrap().schedule = Some(Uuid::from_u128(n));
+            window.draw(form, &machines, vec![]);
+            window.draw(form, &machines, events).1
+        };
+        let prompt = |form: &ProjectForm, n: usize| {
+            let schedules = &form.controller.as_ref().unwrap().form.schedules;
+            schedules.as_ref().unwrap()[n - 1].prompt.clone()
+        };
+
+        let top = find_text(&open(&mut form, 1, vec![]), &first)
+            .unwrap()
+            .top();
+        let over = egui::pos2(window.size.x / 2.0, top + 40.0);
+        let mut wheel = vec![vec![egui::Event::PointerMoved(over)]];
+        wheel.push(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            source: egui::MouseWheelSource::Unknown,
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        wheel.extend(vec![Vec::new(); 30]);
+        let scrolled = find_text(&open(&mut form, 1, wheel), &first).unwrap().top();
+        assert!(scrolled < top - 100.0, "scrolled: {top} to {scrolled}");
+        let other = find_text(&open(&mut form, 2, vec![]), &second).unwrap();
+        assert_eq!(other.top(), top, "the second starts at its top");
+        let back = find_text(&open(&mut form, 1, vec![]), &first).unwrap();
+        assert_eq!(back.top(), scrolled, "the first is where it was");
+
+        let mut edit = click_at(over);
+        edit.push(vec![egui::Event::Text("!".into())]);
+        open(&mut form, 1, edit);
+        assert_ne!(prompt(&form, 1), first, "typed into the first");
+        let mut undo = click_at(over);
+        undo.push(vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        open(&mut form, 2, undo);
+        assert_eq!(prompt(&form, 2), second, "nothing of the first came back");
+    }
+
     #[test]
     fn one_save_takes_the_edits_of_every_tab() {
         let (machines, mut form) = with_schedules(&["Check PRs", "Inspect logs"]);
