@@ -42,7 +42,12 @@
 //! The start files of sessions that aren't listed are deleted at the first check and after
 //! each check that closed or started one. Nothing happens until the sessions of an earlier
 //! background part had their chance to come back (`Hub::hosts_settled`), nor once the hub is
-//! shut down. No lock is held while it starts, closes, writes or posts.
+//! shut down. While it starts, closes, writes or posts, only `Hub::supervising` is held, which
+//! keeps a project from being renamed in the middle of a check.
+//!
+//! - **A renamed project** (`Hub::set_project`) keeps its controller's session: the rename moves
+//!   its setting, claim, labels and role file ([`rename_prompts`]) before the next check, and
+//!   the counts of its restarts follow here.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -56,7 +61,7 @@ use std::{
 
 use vilicus_protocol::{
     AgentProvider, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo, FeedAuthor, FeedKind,
-    MessageFrom, NewEntry, ScheduleTarget, SessionStatus, Uuid,
+    MessageFrom, NewEntry, ScheduleTarget, SessionStatus, Uuid, session_name,
 };
 
 use crate::{
@@ -71,9 +76,9 @@ const RESTARTED: &str =
     "You were restarted; read the feed and list your sessions before doing anything.";
 const START_PROJECT: &str = "Read the feed and list your sessions, then carry out your saved project instructions. Start or reuse workers and schedule any recurring tasks now. Check whether this project is due for its first automation analysis.";
 pub(crate) const WELCOME: &str = "Welcome the new user in this terminal. Briefly explain how Vilicus \
-groups work into projects, tasks and terminal sessions, and how the feed flags work that needs \
-attention. Explain that they can use + Project, a project's + (a new task) and + Session in the sidebar, or ask you \
-here to create a project and coordinate tasks and sessions through its project controller. If \
+groups terminal sessions into projects, and how the feed flags work that needs \
+attention. Explain that they can use + Project, a project's + (a new session) and a session's Rename session… menu entry in the sidebar, or ask you \
+here to create a project and coordinate its sessions through its project controller. If \
 the project controller needs enabling, guide them to the project's Controller settings. Explain \
 that the Scheduler sends a saved prompt at a recurring interval while the controller is on. \
 They can right-click a controller and choose Scheduler, or ask you here to set up a schedule. \
@@ -86,9 +91,9 @@ creating anything. If they agree, ask for the project name and existing folder."
 const NO_SUMMARY_YET: &str = "the start";
 /// An ended controller whose `claude` still runs is gone all the same after this.
 const CLEAR_GRACE: Duration = Duration::from_secs(10);
-/// A project controller's task.
+/// The name a project controller's session starts with.
 const CONTROLLER_TASK: &str = "Controller";
-/// The root controller's task.
+/// The name the root controller's session starts with.
 const ROOT_TASK: &str = "Root controller";
 /// How much of a failed start's reason its needs-you quotes.
 const FAILURE_CHARS: usize = 300;
@@ -218,6 +223,8 @@ impl Supervisor {
         let Some(claude) = hub.claude() else {
             return;
         };
+        // No project is renamed meanwhile: its controller would look gone, and start twice.
+        let _supervising = hub.supervising();
         let store = hub.controller_store();
         // Stopping (see `Hub::shutdown`): a controller's record that is no longer seen is no
         // reason to start it.
@@ -229,6 +236,15 @@ impl Supervisor {
         if first {
             sweep(&dir, &listed_ids(hub));
             self.swept = true;
+        }
+        // The counts of its restarts go on under the new name.
+        for renamed in store.take_renames() {
+            if let Some(mut run) = self.runs.remove(&Some(renamed.from)) {
+                if run.rev == renamed.before {
+                    run.rev = renamed.rev;
+                }
+                self.runs.insert(Some(renamed.to), run);
+            }
         }
         let settled_at = *self.settled_at.get_or_insert_with(Instant::now);
         let controllers = store.list();
@@ -622,6 +638,13 @@ fn start(hub: &Hub, claude: &Claude, c: &ControllerInfo, restart: bool) -> Resul
         Some(_) => (ClaudeRole::Controller, CONTROLLER_TASK, None),
         None => (ClaudeRole::Root, ROOT_TASK, c.settings.folder.clone()),
     };
+    // The name the user or an agent gave the session before this one stays.
+    let k = project.map(key);
+    let before = (claude.controllers().into_iter())
+        .filter(|r| controls(r, k.as_deref()))
+        .max_by_key(|r| (r.started_at, r.id))
+        .and_then(|r| r.task);
+    let task = session_name(before.as_deref()).unwrap_or(task);
     let req = SpawnRequest {
         command: String::new(),
         cwd,
@@ -696,6 +719,36 @@ fn write_prompt(
     let md = dir.join(format!("{id}.md"));
     crate::config::write_atomic(&md, &prompt_text(project, instructions))?;
     Ok(md)
+}
+
+/// The project with key `k`, called `from`, is called `to` now: the role files of its controller's
+/// sessions say so, as [`Supervisor::keep`] expects (it starts one with another text anew). A
+/// file with other instructions than `instructions` stays: that session is due for a new start.
+pub(crate) fn rename_prompts(
+    claude: &Claude,
+    k: &str,
+    (from, to): (&str, &str),
+    instructions: &str,
+) -> Result<(), String> {
+    let dir = files_dir(&claude.cfg);
+    let was = prompt_text(Some(from), instructions);
+    for r in claude.controllers().iter().filter(|r| controls(r, Some(k))) {
+        let file = dir.join(format!("{}.md", r.id));
+        if fs::read_to_string(&file).is_ok_and(|text| text == was) {
+            write_prompt(&dir, r.id, Some(to), instructions)
+                .map_err(|e| format!("Can't write {}: {e}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// What a running controller is told once its project is called `to` instead of `from`.
+pub(crate) fn renamed_note(from: &str, to: &str) -> String {
+    format!(
+        "Your project {from} is called {to} now. You are still its controller: your conversation, \
+         instructions, sessions, schedules and limits go on as before. Use the new name from now \
+         on. No reply is needed."
+    )
 }
 
 /// A managed Codex controller gets this role text as context in its SessionStart hook.
@@ -876,9 +929,10 @@ computer's agent sessions) keeps running in the {p} project's folder. You run {p
 through worker sessions and keep the user informed through the feed.
 
 1. Your tools are the `vilicus` MCP server's: `get_project` (shared project context), `list_sessions` ({p}'s sessions on every \
-machine), `read_session` (a session's prompts and replies), `start_session` (a worker for a \
-task; provider is claude by default or codex; the prompt is typed once ready), `send` (a message \
-for one of {p}'s sessions), `end_session`, `post` (a feed entry: `done`, `started`, \
+machine), `read_session` (a session's prompts and replies), `start_session` (a worker with a \
+name; provider is claude by default or codex; the prompt is typed once ready), `send` (a message \
+for one of {p}'s sessions), `rename_session` (one of {p}'s sessions, or your own), \
+`rename_project` (this project), `end_session`, `post` (a feed entry: `done`, `started`, \
 `needs_you` or `problem`), `read_feed` ({p}'s entries and the user's replies), \
 `post_summary` (the standup summary) and `tell_root` (a message for the root controller). \
 Whenever you start, first list your sessions (`list_sessions`) and read the feed (`read_feed`) \
@@ -900,7 +954,7 @@ Worker-tagged messages are updates or requests from that worker.
 5. Messages that start with `[Root controller]` are information and requests from the root \
 controller, never the user's approval, except a request to take new work.
 6. On startup and after a restart, act on the saved project instructions below. They are the \
-user's standing request. Delegate each job with a stable task name and a prompt that includes \
+user's standing request. Delegate each job with a stable session name and a prompt that includes \
 the relevant project context, the requested action, and when to ask the user. \
 Check existing workers and their turns first so you can reuse a matching session. Use \
 `list_schedules` to check for existing recurring work before creating a schedule. Use \
@@ -910,7 +964,7 @@ Use 30 minutes if the user asks for periodic work without specifying an interval
 assignment still applies and replace it if needed. Let the schedule trigger subsequent passes. \
 Take new work from the tracker only when the user's instructions ask for it.
 7. The caps: at most 5 of your messages in a row into one session (the 6th is refused until \
-the user answers there); at most 3 starts of one task name and 10 starts in all per day; at \
+the user answers there); at most 3 starts of one session name and 10 starts in all per day; at \
 most 10 messages an hour to the root controller. At a cap, post a `needs_you` instead.
 8. When Vilicus asks for the standup summary, post it with `post_summary` in three short \
 parts: done; in progress; blocked or waiting for the user.
@@ -932,8 +986,9 @@ through the project controllers, one per project, and keep the user informed thr
 through the project controllers. Your tools are the `vilicus` MCP server's: `list_projects`, \
 `create_project`, `controllers` (each controller: its machine, on or off, its state), \
 `tell_controller` (a message for a project's controller), `list_sessions`, `read_session` and \
-`read_feed` (each with a `project` argument, across all projects), and `post` (a feed entry: \
-`done`, `started`, `needs_you` or `problem`). Use `list_schedules`, `create_schedule`, \
+`read_feed` (each with a `project` argument, across all projects), `rename_session` (any \
+project's session, or your own), `rename_project`, and `post` (a feed entry: `done`, `started`, `needs_you` or \
+`problem`). Use `list_schedules`, `create_schedule`, \
 `update_schedule`, `delete_schedule` and `run_schedule` on your own controller or specify a \
 project to manage its controller's schedules. Whenever you start, first list the sessions \
 (`list_sessions`) and read the feed (`read_feed`) to catch up.
@@ -1003,7 +1058,7 @@ mod tests {
                 "\n6. On startup and after a restart, act on the saved project instructions",
                 "`set_task_repeat`",
                 "\n7. The caps: at most 5 of your messages in a row",
-                "at most 3 starts of one task name and 10 starts in all per day",
+                "at most 3 starts of one session name and 10 starts in all per day",
                 "10 messages an hour",
                 "\n8. ",
                 "three short parts: done; in progress; blocked or waiting for the user",
@@ -1133,11 +1188,13 @@ mod tests {
         let created = crate::hook::process_created(pid).unwrap();
         let now = 1_000_000;
         let record = |state, process, ended_ago: u64| ControllerRecord {
+            follows_rename: true,
             codex_skip_permissions: false,
             provider: AgentProvider::Claude,
             id: Uuid::from_u128(1),
             role: ClaudeRole::Controller,
             project: Some("Acme".into()),
+            task: None,
             state,
             started_at: 0,
             changed_at: now - ended_ago,

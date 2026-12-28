@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vilicus_protocol::{
-    AgentProvider, ClaudeSpawn, RestoreOffer, SessionInfo, SessionStatus, Uuid,
+    AgentProvider, ClaudeSpawn, RestoreOffer, SessionInfo, SessionStatus, Uuid, session_name,
 };
 
 use crate::{config::write_atomic, hub::SpawnRequest, log, projects::key};
@@ -64,8 +64,8 @@ impl Entry {
         let mut parts: Vec<&str> = self
             .project
             .iter()
-            .chain(&self.task)
             .map(String::as_str)
+            .chain(session_name(self.task.as_deref()))
             .collect();
         if parts.is_empty() {
             parts.push(&self.cwd);

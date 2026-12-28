@@ -560,12 +560,12 @@ fn reserved_task_names_are_refused() {
         ..Default::default()
     };
     let e = hub.spawn(in_acme("controller ")).unwrap_err();
-    assert_eq!(e.to_string(), "Controller is a reserved task name");
+    assert_eq!(e.to_string(), "Controller is a reserved session name");
 
     let id = hub.spawn(in_acme("Login bug")).unwrap().id;
     assert_eq!(
         hub.set_task(id, "Root controller"),
-        Err("Root controller is a reserved task name".into())
+        Err("Root controller is a reserved session name".into())
     );
     assert_eq!(
         hub.list()[0].task.as_deref(),

@@ -662,6 +662,7 @@ fn update_config(exe: &Path, given: RunArgs) -> UpdateConfig {
     let running = build.as_ref().map(|b| b.id.clone());
     let failed_file = config::config_dir().join("update-failed.toml");
     let mut cfg = UpdateConfig::new(exe.to_owned(), build, Arch::current(), failed_file.clone());
+    cfg.settings = Some(config::config_file());
     // Rust opens files sharing delete, so this never blocks the renames of an install.
     cfg.own = File::open(exe)
         .inspect_err(|e| {

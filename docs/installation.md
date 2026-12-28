@@ -3,7 +3,7 @@
 Open **Settings** at the bottom of the sidebar, or use the gear on the folded rail.
 Settings apply to this computer. You can start Vilicus in the background at login,
 hide project names in the app and notifications, set up [phone access](web-ui.md)
-and [check for updates](#updates). Hiding names leaves terminal output visible.
+and choose [how Vilicus updates](#updates). Hiding names leaves terminal output visible.
 
 ## Download
 
@@ -253,16 +253,28 @@ machines outside the network) are not, so rely on the VPN for those and keep tok
 
 ## Updates
 
-Choose **Settings → Check for updates** to verify the latest signed GitHub release manifest
-and compare its build ID with the running window. On Windows and macOS, **Install update** asks
-the background process to check again and apply an eligible update. Click **Restart**
-when the update is ready. On Linux, update manually from **GitHub Releases** or a fresh source build.
+On Windows and macOS, Vilicus updates itself. It checks for a new release at startup and every
+minute, installs it once no session has had input for 30 seconds, and restarts the open window.
+Sessions keep running. To stop this, turn off **Settings → Update automatically**. Each computer
+has its own switch.
+
+To update by hand, choose **Settings → Check for updates** to verify the latest signed GitHub
+release manifest and compare its build ID with the running window. On Windows and macOS,
+**Install update** asks the background process to check again and apply an eligible update. Click
+**Restart** when the update is ready. All of this also works with automatic updates off. On Linux,
+update manually from **GitHub Releases** or a fresh source build.
 Development builds without an ID can look up the latest release and need a manual install.
 
 On Windows and macOS, each background part checks the [latest stable GitHub Release](https://github.com/drussilla/vilicus/releases/latest)
-at startup and every six hours. It can update while the window is closed and the other machines
-are offline. Each PC needs HTTPS access to GitHub and its release asset servers. If a check or
-download fails, Vilicus logs the error and tries again at the next check.
+at startup and every minute. It can update while the window is closed and the other machines
+are offline. Each PC needs HTTPS access to GitHub and its release asset servers. A failed
+check is tried again a minute later. A new build that can't be downloaded or installed is tried
+again after growing pauses, up to about an hour. While checks keep failing, Vilicus logs about
+one line an hour.
+
+- **The switch** is `auto_update` in `helper.toml` (`true` when missing). Turning it off also stops
+  an update that is downloaded and waiting for a quiet moment, unless you chose **Install
+  update** for it. While the file can't be read, nothing updates by itself.
 
 - **Eligibility** depends on the build ID shown when you hover over a machine in the sidebar.
   The background part skips older and equal builds and builds that failed on this PC.
@@ -282,7 +294,14 @@ download fails, Vilicus logs the error and tries again at the next check.
 - **Options** given to `vilicus background` itself (`--listen`, `--shell`, `--token` or
   `VILICUS_TOKEN`) stay in force after an update and after a rollback.
 - **Restart:** when the background part on this PC runs a newer build than the window, the window
-  shows `Vilicus was updated` with a **Restart** button; it closes and starts the new one.
+  shows `Vilicus was updated` with a **Restart** button; it closes and starts the new one. With
+  automatic updates on, the window does this itself after 30 seconds without keyboard or mouse
+  input in it, also while it is in front. It shows the same session or feed again, stays
+  minimized if it was, and leaves the keyboard to the program you are using.
+- **The window waits** while a restart could lose something: an open dialog, menu or sidebar form,
+  a reply or address you typed, a download card, a computer joining the network, selected text,
+  or a terminal scrolled back. It tries each build once by itself. If the new file fails its
+  check, the window stays open with the **Restart** button.
 - **Windows trial and rollback:** the new background part has 10 minutes to prove itself. It must come up
   within 30 seconds and bring the sessions back. If it can't be started, ends or doesn't come up
   within those 30 seconds (whatever its exit code, 0 included), or exits with an error or crashes

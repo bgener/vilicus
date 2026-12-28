@@ -1,9 +1,8 @@
-//! The left panel: the project → task → session tree with the "+" (new task) and
-//! "+ Session" form, "+ Project", each project's "⋯" (Edit, Remove) and each project session's
-//! menu ("Rename task…", "Move to task…"), then the machines section with "+ Shell". It draws
-//! from copies (`Tree`, `MachineView`) and never takes the client's lock; what the user asks
-//! for comes back as a `SidebarAction`. The project form and its logic live in
-//! `project_form`.
+//! The left panel: the project → session tree with the "+" (new session) form, "+ Project",
+//! each project's "⋯" (Edit, Remove) and each project session's menu ("Rename session…"), then
+//! the machines section with "+ Shell". It draws from copies (`Tree`, `MachineView`) and never
+//! takes the client's lock; what the user asks for comes back as a `SidebarAction`. The project
+//! form and its logic live in `project_form`.
 
 mod toolbar;
 
@@ -18,7 +17,7 @@ use eframe::egui::{
 };
 use vilicus_client::{
     ClaudeSpawn, CodexSpawn, ConnState, DesktopState, Outcome, RequestId, SessionInfo,
-    SessionStatus, Uuid,
+    SessionStatus, UNNAMED_SESSION, Uuid, session_name,
 };
 
 use crate::{
@@ -28,7 +27,7 @@ use crate::{
     privacy,
     project_form::{self, LabelEdit, LabelReply, ProjectAction, SessionAction},
     theme::{self, color},
-    tree::{self, MachineView, ProjectNode, SessionRef, TaskNode, Tree},
+    tree::{self, MachineView, ProjectNode, SessionRef, Tree},
 };
 
 /// The command a project's form proposes until another one is started there.
@@ -37,9 +36,8 @@ const DEFAULT_COMMAND: &str = "claude";
 const NOT_SET_UP: &str = "not set up on any connected machine";
 /// Errors under a form or a machine.
 pub const ERROR: Color32 = Color32::from_rgb(240, 100, 100);
-/// Left offsets of task rows and session rows inside a project.
-const TASK_INDENT: f32 = 14.0;
-const SESSION_INDENT: f32 = 26.0;
+/// Left offset of the rows inside a project.
+const ROW_INDENT: f32 = 14.0;
 
 /// The "+ Shell" form of one machine: a plain session (no project, no direnv).
 pub struct ShellForm {
@@ -58,27 +56,9 @@ impl Default for ShellForm {
     }
 }
 
-/// Which "+ Task" or "+ Session" form is open.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FormId {
-    /// "+ Task" of a project (its key).
-    NewTask(String),
-    /// "+ Session" of a project's task (project key, task name).
-    NewSession(String, String),
-}
-
-impl FormId {
-    pub fn project_key(&self) -> &str {
-        match self {
-            FormId::NewTask(key) | FormId::NewSession(key, _) => key,
-        }
-    }
-}
-
-/// The one task form ("+ Task" or "+ Session") of the sidebar.
-/// What the task form starts.
+/// What the "+" form starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TaskKind {
+pub enum LaunchKind {
     /// A Claude session, started by the background part with Vilicus's hooks.
     #[default]
     Claude,
@@ -89,27 +69,29 @@ pub enum TaskKind {
 
 /// Older helpers use the command form by default. Keep an explicit Codex selection so the
 /// user can choose another machine or launch option if the capability disappears.
-pub fn effective_kind(form: &TaskForm, machines: &[MachineView]) -> TaskKind {
-    if form.kind == TaskKind::Codex
+pub fn effective_kind(form: &SessionForm, machines: &[MachineView]) -> LaunchKind {
+    if form.kind == LaunchKind::Codex
         || machines
             .get(form.machine)
             .is_some_and(|v| v.controllers_feature)
     {
         form.kind
     } else {
-        TaskKind::Command
+        LaunchKind::Command
     }
 }
 
+/// The one "+" (new session) form of the sidebar.
 #[derive(Debug)]
-pub struct TaskForm {
-    pub open: Option<FormId>,
-    /// The task's name; fixed for "+ Session".
-    pub task: String,
+pub struct SessionForm {
+    /// The key of the project it starts a session of.
+    pub open: Option<String>,
+    /// What to call the session; may stay empty.
+    pub name: String,
     /// The machine the session starts on.
     pub machine: usize,
     /// The selected launch option. A stale Codex selection requires a new choice.
-    pub kind: TaskKind,
+    pub kind: LaunchKind,
     /// Claude: start with `--dangerously-skip-permissions`.
     pub skip_permissions: bool,
     /// Codex: start with `--dangerously-bypass-approvals-and-sandbox` (on by default, like
@@ -130,14 +112,14 @@ pub struct TaskForm {
     pub project: String,
 }
 
-impl Default for TaskForm {
+impl Default for SessionForm {
     fn default() -> Self {
-        TaskForm {
+        SessionForm {
             open: None,
-            task: String::new(),
+            name: String::new(),
             machine: 0,
             command: String::new(),
-            kind: TaskKind::Claude,
+            kind: LaunchKind::Claude,
             skip_permissions: true,
             codex_skip_permissions: true,
             prompt: String::new(),
@@ -162,14 +144,15 @@ pub enum SidebarAction {
         command: String,
         cwd: Option<String>,
     },
-    /// Start in a task form: a session of `task` in `project` (that machine's own name for
-    /// it). The app sends it and tells the sidebar the request (`SidebarState::started`).
-    StartTask {
+    /// Start in the "+" form: a session called `name` in `project` (that machine's own name
+    /// for it). The app sends it and tells the sidebar the request (`SidebarState::started`).
+    StartSession {
         machine: usize,
         project: String,
-        task: String,
-        launch: TaskLaunch,
-        form: FormId,
+        name: String,
+        launch: Launch,
+        /// The form's project (its key).
+        form: String,
     },
     /// Read `machines.toml` again and reconnect.
     Reload,
@@ -178,7 +161,7 @@ pub enum SidebarAction {
     Restart,
     /// "+ Project", or a project's "⋯" → Edit / Remove.
     Project(ProjectAction),
-    /// From a project session's menu: rename its task, or move it to another task.
+    /// From a session's menu: rename it.
     Session(SessionAction),
     /// Find machines: look for machines on the local network (this computer's own helper).
     Discover,
@@ -201,7 +184,7 @@ pub enum SidebarAction {
 }
 
 #[derive(Debug)]
-pub enum TaskLaunch {
+pub enum Launch {
     Command(String),
     Claude(ClaudeSpawn),
     Codex(CodexSpawn),
@@ -211,17 +194,17 @@ pub enum TaskLaunch {
 #[derive(Default)]
 pub struct SidebarState {
     pub hide_project_names: bool,
-    pub task_form: TaskForm,
+    pub session_form: SessionForm,
     /// One "+ Shell" form per machine, in `machines.toml` order.
     pub shell_forms: Vec<ShellForm>,
     /// Keys of the folded projects (and grey groups).
     pub collapsed: BTreeSet<String>,
     /// The command last started per project key.
     pub commands: HashMap<String, String>,
-    /// Requests of task forms closed while they waited: their answers are still taken (and
+    /// Requests of "+" forms closed while they waited: their answers are still taken (and
     /// dropped), so nothing piles up in the client.
     pub abandoned: Vec<(usize, RequestId)>,
-    /// The open "Rename task…" or "New task…" field of the session menu.
+    /// The open "Rename session…" field.
     pub label_edit: Option<LabelEdit>,
     /// The panel is folded to the rail (kept per computer).
     pub rail_folded: bool,
@@ -238,23 +221,38 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
-    /// Opens the task form as `id` for `project` (its name), with `task` filled in and
-    /// `machine` chosen, closing the form open before.
-    pub fn open_task_form(&mut self, id: FormId, project: &str, task: &str, machine: usize) {
-        self.close_task_form();
+    /// Whether a form is open or something typed isn't sent yet: a restart would lose it.
+    pub fn has_draft(&self) -> bool {
+        self.session_form.open.is_some()
+            || self.shell_forms.iter().any(|f| f.open)
+            || self.label_edit.is_some()
+            || self.rename.is_some()
+            || self.confirm_reset
+            || !self.join_address.trim().is_empty()
+    }
+
+    /// Whether the "Rename session…" field is open for session `id` on `machine`.
+    fn renames(&self, machine: usize, id: Uuid) -> bool {
+        (self.label_edit.as_ref()).is_some_and(|e| e.renames(machine, id))
+    }
+
+    /// Opens the "+" form of the project with key `key` and name `project`, with `machine`
+    /// chosen, closing the form open before.
+    pub fn open_session_form(&mut self, key: &str, project: &str, machine: usize) {
+        self.close_session_form();
         let command = self
             .commands
-            .get(id.project_key())
+            .get(key)
             .cloned()
             .unwrap_or_else(|| DEFAULT_COMMAND.to_owned());
-        self.task_form = TaskForm {
-            open: Some(id),
-            task: task.to_owned(),
+        self.session_form = SessionForm {
+            open: Some(key.to_owned()),
+            name: String::new(),
             machine,
             command,
             skip_permissions: true,
             codex_skip_permissions: true,
-            kind: TaskKind::Claude,
+            kind: LaunchKind::Claude,
             prompt: String::new(),
             args: String::new(),
             pending: None,
@@ -264,26 +262,26 @@ impl SidebarState {
         };
     }
 
-    /// Closes the task form. A request it still waits for goes to `abandoned`: its answer is
+    /// Closes the form. A request it still waits for goes to `abandoned`: its answer is
     /// taken all the same, and the session it may start is not selected.
-    pub fn close_task_form(&mut self) {
-        if let Some(request) = self.task_form.pending.take() {
+    pub fn close_session_form(&mut self) {
+        if let Some(request) = self.session_form.pending.take() {
             self.abandoned.push(request);
         }
-        self.task_form = TaskForm::default();
+        self.session_form = SessionForm::default();
     }
 
-    /// The app sent `form`'s Start to `machine` as `request`, while `selection` was the
+    /// The app sent the Start of project `form`'s form to `machine` as `request`, while `selection` was the
     /// selected session. The form waits for the answer; if that form is no longer the open
     /// one, the answer is dropped when it comes.
     pub fn started(
         &mut self,
-        form: FormId,
+        form: String,
         machine: usize,
         request: RequestId,
         selection: Option<(usize, Uuid)>,
     ) {
-        let f = &mut self.task_form;
+        let f = &mut self.session_form;
         if f.open.as_ref() == Some(&form) && f.pending.is_none() {
             f.pending = Some((machine, request));
             f.selection = selection;
@@ -317,19 +315,19 @@ impl SidebarState {
         };
         self.abandoned
             .retain(|&(machine, request)| machine != m || take(request).is_none());
-        let (machine, request) = self.task_form.pending?;
+        let (machine, request) = self.session_form.pending?;
         if machine != m {
             return None;
         }
         let outcome = take(request)?;
-        self.task_form.pending = None;
+        self.session_form.pending = None;
         match outcome {
             Outcome::Spawned(id) => {
-                let then = std::mem::take(&mut self.task_form).selection;
+                let then = std::mem::take(&mut self.session_form).selection;
                 select_started(selected, then).then_some(id)
             }
             Outcome::Failed(message) => {
-                self.task_form.error = Some(message);
+                self.session_form.error = Some(message);
                 None
             }
             // Not an answer to a spawn.
@@ -343,10 +341,10 @@ impl SidebarState {
         }
     }
 
-    /// Forgets the task form, the session menu's field and every request: the client they
+    /// Forgets the "+" form, the session menu's field and every request: the client they
     /// went to is gone, and the machines may be numbered differently (Reload).
     pub fn forget_requests(&mut self) {
-        self.task_form = TaskForm::default();
+        self.session_form = SessionForm::default();
         self.abandoned.clear();
         self.label_edit = None;
         self.rename = None;
@@ -377,7 +375,7 @@ impl RenameForm {
     }
 }
 
-/// Whether a session the task form started is selected when it is answered: only while the
+/// Whether a session the "+" form started is selected when it is answered: only while the
 /// selection (`now`) is still the one when Start was pressed (`at_start`), or there is none,
 /// so a late answer never takes the view away from a session the user chose meanwhile.
 pub fn select_started(now: Option<(usize, Uuid)>, at_start: Option<(usize, Uuid)>) -> bool {
@@ -386,7 +384,7 @@ pub fn select_started(now: Option<(usize, Uuid)>, at_start: Option<(usize, Uuid)
 
 /// The machines a project's sessions can start on: those defining it with a folder that are
 /// connected and know projects, in machine order.
-pub fn task_machines(project: &ProjectNode, machines: &[MachineView]) -> Vec<usize> {
+pub fn session_machines(project: &ProjectNode, machines: &[MachineView]) -> Vec<usize> {
     project
         .defined_on
         .iter()
@@ -400,28 +398,17 @@ pub fn task_machines(project: &ProjectNode, machines: &[MachineView]) -> Vec<usi
         .collect()
 }
 
-/// The machine of a task's most recently started session: where "+ Session" starts.
-pub fn default_machine(task: &TaskNode) -> usize {
-    task.sessions
-        .iter()
-        .max_by_key(|s| (s.info.started_at, s.info.id))
-        .map_or(0, |s| s.machine)
-}
-
-/// What a task started without a name is called.
-const DEFAULT_TASK: &str = ".";
-
-/// The task name Start uses: the one typed, trimmed, else [`DEFAULT_TASK`].
-fn task_name(form: &TaskForm) -> &str {
-    match form.task.trim() {
-        "" => DEFAULT_TASK,
+/// The name Start gives the session: the one typed, trimmed, else none.
+fn typed_name(form: &SessionForm) -> &str {
+    match form.name.trim() {
+        "" => UNNAMED_SESSION,
         name => name,
     }
 }
 
-/// The task name (`task_name`) has at most 40 characters, and the machine is one of `choices`.
-pub fn check_task_form(form: &TaskForm, choices: &[usize]) -> Result<(), String> {
-    project_form::check_name("task", task_name(form))?;
+/// The name (`typed_name`) has at most 40 characters, and the machine is one of `choices`.
+pub fn check_session_form(form: &SessionForm, choices: &[usize]) -> Result<(), String> {
+    project_form::check_name("session", typed_name(form))?;
     if choices.is_empty() {
         return Err(format!("This project is {NOT_SET_UP}"));
     }
@@ -431,7 +418,7 @@ pub fn check_task_form(form: &TaskForm, choices: &[usize]) -> Result<(), String>
     Ok(())
 }
 
-/// What a session is called in the list: its title, unless the shell set it to its own exe
+/// What a session without a name is called in the list: its title, unless the shell set it to its own exe
 /// path (or nothing), else its command, else "shell".
 pub fn display_name(s: &SessionInfo) -> String {
     let title = s.title.trim();
@@ -443,6 +430,41 @@ pub fn display_name(s: &SessionInfo) -> String {
         s.command.trim().to_owned()
     } else {
         "shell".to_owned()
+    }
+}
+
+/// What session `s` of project `p` is called in the list: its name, with its title behind it
+/// when another of the project's sessions has the same name; else its title.
+fn row_label(ctx: &egui::Context, p: &ProjectNode, s: &SessionRef) -> String {
+    let title = display_name(&s.info);
+    let Some(name) = s.info.name() else {
+        return title;
+    };
+    let same = |other: &&SessionRef| other.info.name() == Some(name);
+    if p.sessions.iter().filter(same).count() > 1 {
+        with_title(ctx, name, &title)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// `‹label› · ‹title›`, each without the project names while they are hidden.
+fn with_title(ctx: &egui::Context, label: &str, title: &str) -> String {
+    [privacy::text(ctx, label), privacy::text(ctx, title)]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// What a controller's row is called: `kind` ("Controller", "Root controller"), after the name
+/// the user gave its session, if any.
+fn controller_label(kind: &str, session: Option<&SessionInfo>) -> String {
+    match session.and_then(|info| session_name(info.task.as_deref())) {
+        Some(name) if !name.eq_ignore_ascii_case(kind) => {
+            format!("{name} · {}", kind.to_lowercase())
+        }
+        _ => kind.to_owned(),
     }
 }
 
@@ -466,7 +488,7 @@ fn desktop_warning(desktop: &DesktopState) -> Option<&'static str> {
 }
 
 /// The hover text of a session's dot on the rail: "Acme › Login bug › title · Remote PC"
-/// (`project` = its name and task), or "title · Remote PC" without a project.
+/// (`project` = its name and the session's, which may be empty), or "title · Remote PC" without a project.
 pub fn rail_tooltip(
     ctx: &egui::Context,
     project: Option<(&str, &str)>,
@@ -533,7 +555,7 @@ fn prepare_project_names(ui: &Ui, tree: &Tree, machines: &[MachineView], state: 
         groups
             .chain(feeds)
             .chain(definitions)
-            .chain([state.task_form.project.as_str()]),
+            .chain([state.session_form.project.as_str()]),
     );
 }
 
@@ -603,11 +625,7 @@ pub fn show_rail(
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             for p in tree.projects.iter().chain(&tree.unknown) {
-                let sessions: Vec<(&TaskNode, &SessionRef)> = p
-                    .tasks
-                    .iter()
-                    .flat_map(|t| t.sessions.iter().map(move |s| (t, s)))
-                    .collect();
+                let sessions = &p.sessions;
                 if sessions.is_empty() {
                     continue;
                 }
@@ -621,12 +639,12 @@ pub fn show_rail(
                 );
                 let bar_color = p.color.unwrap_or(theme::EXITED);
                 ui.painter().rect_filled(bar, 2.0, color(bar_color));
-                for (i, (t, s)) in sessions.into_iter().enumerate() {
+                for (i, s) in sessions.iter().enumerate() {
                     let row = Rect::from_min_size(
                         rect.left_top() + vec2(RAIL_BAR + 2.0, RAIL_ROW * i as f32),
                         vec2(rect.width() - RAIL_BAR - 2.0, RAIL_ROW),
                     );
-                    let project = Some((p.name.as_str(), t.name.as_str()));
+                    let project = Some((p.name.as_str(), s.info.name().unwrap_or_default()));
                     rail_dot(ui, row, s, project, machines, selected, &mut action);
                 }
                 ui.add_space(8.0);
@@ -975,12 +993,15 @@ fn controller_notes(ui: &mut Ui, info: &vilicus_client::ControllerInfo, indent: 
     }
 }
 
-/// A controller row's menu: Edit… (the project form, or the root's dialog) and Turn off.
+/// A controller row's menu: Edit… (the project form's Controller tab, or the root's dialog),
+/// Rename session… while it has a `session`, and Turn off.
 fn controller_menu(
     ui: &mut Ui,
     machines: &[MachineView],
     project_key: Option<&str>,
     current: Option<&(usize, vilicus_client::ControllerInfo)>,
+    session: Option<(usize, &SessionInfo)>,
+    state: &mut SidebarState,
     action: &mut Option<SidebarAction>,
 ) {
     if let Some((machine, info)) = current
@@ -1019,9 +1040,12 @@ fn controller_menu(
     }
     if ui.button("Edit…").clicked() {
         *action = Some(match project_key {
-            Some(key) => SidebarAction::Project(ProjectAction::Open(Some(key.to_owned()))),
+            Some(key) => SidebarAction::Controller(ControllerAction::Edit(key.to_owned())),
             None => SidebarAction::Controller(ControllerAction::OpenRoot),
         });
+    }
+    if let Some((machine, info)) = session {
+        rename_button(ui, machine, info, machines, state);
     }
     // Its machine away, another machine records the turn-off (`turn_off_request`).
     if let Some((machine, info)) = current {
@@ -1050,11 +1074,13 @@ fn controller_menu(
     }
 }
 
-/// The root controller's row, under Feed: `◆ Root controller`, its state mark while it runs,
-/// else `Set up…`. A click shows its session; its menu has Edit… and Turn off.
+/// The root controller's row, under Feed: `◆ Root controller` (after the name the user gave its
+/// session), its state mark while it runs, else `Set up…`. A click shows its session; its menu
+/// has Edit…, Rename session… and Turn off.
 fn root_row(
     ui: &mut Ui,
     machines: &[MachineView],
+    state: &mut SidebarState,
     selected: Option<(usize, Uuid)>,
     action: &mut Option<SidebarAction>,
 ) {
@@ -1067,6 +1093,10 @@ fn root_row(
         let machine = &machines[m];
         Some((machine.sessions.iter().find(|s| s.id == id)?, machine))
     });
+    if session.is_some_and(|(m, id)| state.renames(m, id)) {
+        label_field(ui, state, 12, action);
+        return;
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let resp = ui
         .interact(rect, ui.scope_id().with("root row"), Sense::click())
@@ -1108,7 +1138,9 @@ fn root_row(
         theme::TEXT_DIM
     };
     let mut job = LayoutJob::default();
-    job.append("◆ Root controller", 0.0, format(13.5, text));
+    let label = controller_label("Root controller", listed.map(|(info, _)| info));
+    let label = format!("◆ {}", privacy::text(ui.ctx(), &label));
+    job.append(&label, 0.0, format(13.5, text));
     let resp = controller_session_details(ui, &mut job, resp, listed);
     paint_line(
         ui,
@@ -1121,7 +1153,10 @@ fn root_row(
     if let Some((m, id)) = session {
         session_click(&resp, m, id, action);
     }
-    resp.context_menu(|ui| controller_menu(ui, machines, None, current.as_ref(), action));
+    let target = session.and_then(|(m, _)| Some((m, listed?.0)));
+    resp.context_menu(|ui| {
+        controller_menu(ui, machines, None, current.as_ref(), target, state, action);
+    });
     if let Some((_, info)) = &current {
         controller_notes(ui, info, 12);
     }
@@ -1129,15 +1164,21 @@ fn root_row(
 }
 
 /// A project controller and its session share a selectable row and the controller menu.
+#[expect(clippy::too_many_arguments, reason = "the sidebar's drawing context")]
 fn controller_row(
     ui: &mut Ui,
     p: &ProjectNode,
     current: Option<&(usize, vilicus_client::ControllerInfo)>,
     session: Option<&SessionRef>,
     machines: &[MachineView],
+    state: &mut SidebarState,
     selected: Option<(usize, Uuid)>,
     action: &mut Option<SidebarAction>,
 ) {
+    if session.is_some_and(|s| state.renames(s.machine, s.info.id)) {
+        label_field(ui, state, ROW_INDENT as i8, action);
+        return;
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     let resp = ui
         .interact(rect, ui.scope_id().with("controller row"), Sense::click())
@@ -1159,7 +1200,12 @@ fn controller_row(
         color(rgb),
     );
     let mut job = LayoutJob::default();
-    job.append("Controller", 0.0, format(13.5, theme::TEXT));
+    let label = controller_label("Controller", session.map(|s| &s.info));
+    job.append(
+        &privacy::text(ui.ctx(), &label),
+        0.0,
+        format(13.5, theme::TEXT),
+    );
     let resp = controller_session_details(
         ui,
         &mut job,
@@ -1169,7 +1215,7 @@ fn controller_row(
     paint_line(
         ui,
         Rect::from_min_max(
-            pos2(rect.left() + TASK_INDENT, rect.top()),
+            pos2(rect.left() + ROW_INDENT, rect.top()),
             pos2(rect.right() - 24.0, rect.bottom()),
         ),
         job,
@@ -1177,15 +1223,13 @@ fn controller_row(
     if let Some((m, id)) = target {
         session_click(&resp, m, id, action);
     }
-    resp.context_menu(|ui| controller_menu(ui, machines, Some(&p.key), current, action));
+    let target = session.map(|s| (s.machine, &s.info));
+    resp.context_menu(|ui| {
+        controller_menu(ui, machines, Some(&p.key), current, target, state, action);
+    });
     if let Some((_, info)) = current {
-        controller_notes(ui, info, TASK_INDENT as i8);
+        controller_notes(ui, info, ROW_INDENT as i8);
     }
-}
-
-/// Whether `name` is the project controller's reserved task name.
-fn is_controller_task(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("Controller")
 }
 
 fn tree_section(
@@ -1196,38 +1240,32 @@ fn tree_section(
     selected: Option<(usize, Uuid)>,
     action: &mut Option<SidebarAction>,
 ) {
-    // Its task or session was renamed, moved or closed elsewhere meanwhile.
+    // Its session was closed elsewhere meanwhile.
     if state.label_edit.as_ref().is_some_and(|e| !e.is_in(tree)) {
         state.label_edit = None;
     }
     feed_row(ui, machines, state, action);
-    root_row(ui, machines, selected, action);
+    root_row(ui, machines, state, selected, action);
     for p in &tree.projects {
         ui.push_id(("project", &p.key), |ui| {
-            project_block(ui, tree, p, true, machines, state, selected, action);
+            project_block(ui, p, true, machines, state, selected, action);
         });
     }
     for p in &tree.unknown {
         ui.push_id(("unknown", &p.key), |ui| {
-            project_block(ui, tree, p, false, machines, state, selected, action);
+            project_block(ui, p, false, machines, state, selected, action);
         });
     }
     // A form whose project left the tree (removed elsewhere meanwhile) stays, with its answer.
-    if let Some(id) = &state.task_form.open {
-        let key = id.project_key();
-        if !tree
-            .projects
-            .iter()
-            .chain(&tree.unknown)
-            .any(|p| p.key == key)
-        {
-            ui.push_id("orphan form", |ui| {
-                let name = state.task_form.project.clone();
-                group_header(ui, &name, None, Fold::Fixed, false, false, None);
-                note(ui, NOT_SET_UP, color(theme::TEXT_DIM), 12);
-                task_form(ui, None, &[], machines, state, 12, action);
-            });
-        }
+    if let Some(key) = &state.session_form.open
+        && !(tree.projects.iter().chain(&tree.unknown)).any(|p| p.key == *key)
+    {
+        ui.push_id("orphan form", |ui| {
+            let name = state.session_form.project.clone();
+            group_header(ui, &name, None, Fold::Fixed, false, false, None);
+            note(ui, NOT_SET_UP, color(theme::TEXT_DIM), 12);
+            session_form(ui, None, &[], machines, state, 12, action);
+        });
     }
 
     ui.add_space(8.0);
@@ -1254,19 +1292,17 @@ fn tree_section(
         );
         ui.add_space(2.0);
         for s in other {
-            // Plain sessions have no task, so no menu.
-            let _ = session_row(ui, s, 4.0, machines, selected, action);
+            // Only sessions in a project can be renamed, so no menu.
+            let _ = session_row(ui, s, 4.0, None, machines, selected, action);
         }
     }
     ui.add_space(8.0);
 }
 
-/// A project (`defined`) or a grey group: its header, the task form when it belongs here,
-/// then its tasks and their sessions unless folded.
-#[expect(clippy::too_many_arguments, reason = "the sidebar's drawing context")]
+/// A project (`defined`) or a grey group: its header, the "+" form when it is open here, then
+/// its controller and its sessions unless folded.
 fn project_block(
     ui: &mut Ui,
-    tree: &Tree,
     p: &ProjectNode,
     defined: bool,
     machines: &[MachineView],
@@ -1274,21 +1310,24 @@ fn project_block(
     selected: Option<(usize, Uuid)>,
     action: &mut Option<SidebarAction>,
 ) {
-    let choices = task_machines(p, machines);
+    let choices = session_machines(p, machines);
     let first = choices.first().copied();
-    let folded = state.collapsed.contains(&p.key);
-    let new_task = FormId::NewTask(p.key.clone());
-    // The project's controller (on): its `Controller` task row comes first, also while it has
-    // no session (starting, or given up).
+    // The rows show while one of them is being renamed: its row is the name field then.
+    let renaming = (p.sessions.iter()).any(|s| state.renames(s.machine, s.info.id));
+    let folded = state.collapsed.contains(&p.key) && !renaming;
+    // The project's controller (on): its row comes first, also while it has no session
+    // (starting, or given up).
     let controller = defined
         .then(|| ControllerForm::current(Some(&p.name), machines))
         .flatten()
         .filter(|(_, c)| c.settings.on);
-    let single = single_row(p, controller.as_ref(), state);
+    let single = (!renaming)
+        .then(|| single_row(p, controller.as_ref()))
+        .flatten();
     let fold = if single.is_some() {
         Fold::Single
     } else if folded {
-        Fold::Folded(p.tasks.iter().map(|t| t.sessions.len()).sum())
+        Fold::Folded(p.sessions.len())
     } else {
         Fold::Open
     };
@@ -1308,37 +1347,26 @@ fn project_block(
     // A project with one row: the rest of its header line is that row.
     let rest = clicks.rest.unwrap_or(Rect::NOTHING);
     match single {
-        Some(SingleRow::Task(t)) => {
-            let id = FormId::NewSession(p.key.clone(), t.name.clone());
-            let open_here = state.task_form.open.as_ref() == Some(&id);
-            let s = &t.sessions[0];
-            let (content, button) = task_row_rects(ui, rest, first.is_some(), open_here);
+        Some(SingleRow::Session(s)) => {
             let row = single_row_content(
                 ui,
-                content,
+                rest,
                 (&p.name, p.color.filter(|_| defined)),
-                &t.name,
+                &row_label(ui.ctx(), p, s),
                 Some(s),
                 tree::session_dot(&s.info),
                 machines,
                 selected,
             );
             session_click(&row, s.machine, s.info.id, action);
-            row.context_menu(|ui| {
-                session_menu(ui, tree, p, t, s, machines, state, action);
-            });
-            if add_session_button(ui, button)
-                && let Some(first) = first
-            {
-                toggle_session_form(state, id, p, t, &choices, first);
-            }
+            row.context_menu(|ui| rename_button(ui, s.machine, &s.info, machines, state));
         }
         Some(SingleRow::Controller(session)) => {
             let row = single_row_content(
                 ui,
                 rest,
                 (&p.name, p.color.filter(|_| defined)),
-                "Controller",
+                &controller_label("Controller", session.map(|s| &s.info)),
                 session,
                 controller_dot(session.map(|s| &s.info)),
                 machines,
@@ -1347,8 +1375,10 @@ fn project_block(
             if let Some(s) = session {
                 session_click(&row, s.machine, s.info.id, action);
             }
+            let target = session.map(|s| (s.machine, &s.info));
+            let current = controller.as_ref();
             row.context_menu(|ui| {
-                controller_menu(ui, machines, Some(&p.key), controller.as_ref(), action);
+                controller_menu(ui, machines, Some(&p.key), current, target, state, action);
             });
         }
         None => {}
@@ -1364,140 +1394,55 @@ fn project_block(
     if clicks.remove {
         *action = Some(SidebarAction::Project(ProjectAction::Remove(p.key.clone())));
     }
-    if clicks.new_task
+    if clicks.new_session
         && let Some(first) = first
     {
-        if state.task_form.open.as_ref() == Some(&new_task) {
-            state.close_task_form();
+        if state.session_form.open.as_ref() == Some(&p.key) {
+            state.close_session_form();
         } else {
-            state.open_task_form(new_task.clone(), &p.name, "", first);
+            state.open_session_form(&p.key, &p.name, first);
         }
     }
     if !defined {
         note(ui, NOT_SET_UP, color(theme::TEXT_DIM), 12);
     }
     if let (Some(SingleRow::Controller(_)), Some((_, info))) = (&single, &controller) {
-        controller_notes(ui, info, TASK_INDENT as i8);
+        controller_notes(ui, info, ROW_INDENT as i8);
     }
-    // "+ Task", or a "+ Session" whose task row isn't drawn (one-row project, folded, or no
-    // sessions left): under the header.
-    let under_header = match &state.task_form.open {
-        Some(FormId::NewTask(key)) => *key == p.key,
-        Some(FormId::NewSession(key, task)) => {
-            *key == p.key
-                && (single.is_some() || folded || !p.tasks.iter().any(|t| t.name == *task))
-        }
-        None => false,
-    };
-    if under_header {
-        task_form(ui, Some(p), &choices, machines, state, 12, action);
-    }
-    if let Some(SingleRow::Task(t)) = single {
-        let s = &t.sessions[0];
-        let moving = state
-            .label_edit
-            .as_ref()
-            .is_some_and(|e| e.moves(s.machine, s.info.id));
-        if moving {
-            // "Move to task…" → "New task…": the name field under the row.
-            label_field(ui, state, TASK_INDENT as i8, action);
-        }
+    if state.session_form.open.as_ref() == Some(&p.key) {
+        session_form(ui, Some(p), &choices, machines, state, 12, action);
     }
     if !folded && single.is_none() {
-        let mut tasks: Vec<&TaskNode> = p.tasks.iter().collect();
-        tasks.sort_by_key(|t| !is_controller_task(&t.name));
-        if controller.is_some() && !tasks.first().is_some_and(|t| is_controller_task(&t.name)) {
+        let current = controller.as_ref();
+        let active = controller_session(p, current);
+        if active.is_some() || current.is_some() {
             ui.push_id("controller row", |ui| {
-                controller_row(ui, p, controller.as_ref(), None, machines, selected, action);
+                controller_row(ui, p, current, active, machines, state, selected, action);
             });
         }
-        for t in tasks {
-            if is_controller_task(&t.name) {
-                ui.push_id(("task", &t.name), |ui| {
-                    let active = controller_session(t, controller.as_ref());
-                    controller_row(
-                        ui,
-                        p,
-                        controller.as_ref(),
-                        active,
-                        machines,
-                        selected,
-                        action,
-                    );
-                    for s in &t.sessions {
-                        if active.is_some_and(|a| (a.machine, a.info.id) == (s.machine, s.info.id))
-                        {
-                            continue;
-                        }
-                        let row = session_row(ui, s, SESSION_INDENT, machines, selected, action);
-                        row.context_menu(|ui| {
-                            controller_menu(
-                                ui,
-                                machines,
-                                Some(&p.key),
-                                controller.as_ref(),
-                                action,
-                            );
-                        });
-                    }
-                });
+        let is_active = |s: &SessionRef| {
+            active.is_some_and(|a| (a.machine, a.info.id) == (s.machine, s.info.id))
+        };
+        for s in p.sessions.iter().filter(|s| !is_active(s)) {
+            if state.renames(s.machine, s.info.id) {
+                label_field(ui, state, ROW_INDENT as i8, action);
                 continue;
             }
-            ui.push_id(("task", &t.name), |ui| {
-                let id = FormId::NewSession(p.key.clone(), t.name.clone());
-                let open_here = state.task_form.open.as_ref() == Some(&id);
-                let renaming = state
-                    .label_edit
-                    .as_ref()
-                    .is_some_and(|e| e.renames(&p.key, &t.name));
-                let single = t.sessions.len() == 1;
-                let mut compact_row = None;
-                let add_session = if renaming {
-                    // "Rename task…": the name field in place of the row.
-                    label_field(ui, state, TASK_INDENT as i8, action);
-                    false
-                } else if single {
-                    let (row, add) = one_session_task_row(
-                        ui,
-                        t,
-                        first.is_some(),
-                        open_here,
-                        machines,
-                        selected,
-                        action,
-                    );
-                    compact_row = Some(row);
-                    add
+            // An earlier controller's session keeps the controller's menu.
+            let earlier = tree::is_controller(&s.info);
+            let label = if earlier {
+                let label = controller_label("Controller", Some(&s.info));
+                with_title(ui.ctx(), &label, &display_name(&s.info))
+            } else {
+                row_label(ui.ctx(), p, s)
+            };
+            let row = session_row(ui, s, ROW_INDENT, Some(&label), machines, selected, action);
+            row.context_menu(|ui| {
+                if earlier {
+                    let target = Some((s.machine, &s.info));
+                    controller_menu(ui, machines, Some(&p.key), current, target, state, action);
                 } else {
-                    task_row(ui, t, first.is_some(), open_here)
-                };
-                if add_session && let Some(first) = first {
-                    toggle_session_form(state, id.clone(), p, t, &choices, first);
-                }
-                if state.task_form.open.as_ref() == Some(&id) {
-                    task_form(ui, Some(p), &choices, machines, state, 26, action);
-                }
-                for s in &t.sessions {
-                    let (row, indent) = if single {
-                        let Some(row) = compact_row.take() else { break }; // replaced by the rename field
-                        (row, TASK_INDENT)
-                    } else {
-                        (
-                            session_row(ui, s, SESSION_INDENT, machines, selected, action),
-                            SESSION_INDENT,
-                        )
-                    };
-                    row.context_menu(|ui| {
-                        session_menu(ui, tree, p, t, s, machines, state, action);
-                    });
-                    let moving = state
-                        .label_edit
-                        .as_ref()
-                        .is_some_and(|e| e.moves(s.machine, s.info.id));
-                    if moving {
-                        // "Move to task…" → "New task…": the name field under the row.
-                        label_field(ui, state, indent as i8, action);
-                    }
+                    rename_button(ui, s.machine, &s.info, machines, state);
                 }
             });
         }
@@ -1508,49 +1453,38 @@ fn project_block(
 /// The one row of a project drawn on its header line.
 #[derive(Clone, Copy)]
 enum SingleRow<'a> {
-    /// Its only task, with its only session.
-    Task(&'a TaskNode),
-    /// Its controller, the only task, with its session (none while starting or given up).
+    /// Its only session.
+    Session(&'a SessionRef),
+    /// Its controller, with its session (none while starting or given up).
     Controller(Option<&'a SessionRef>),
 }
 
-/// Whether the project has exactly one row under its header: one task with one session, or
-/// only its controller. A task being renamed keeps its own row (the name field).
+/// Whether the project has exactly one row under its header: one session, or only its
+/// controller.
 fn single_row<'a>(
     p: &'a ProjectNode,
     controller: Option<&(usize, vilicus_client::ControllerInfo)>,
-    state: &SidebarState,
 ) -> Option<SingleRow<'a>> {
-    match &p.tasks[..] {
-        [] => controller.map(|_| SingleRow::Controller(None)),
-        [t] if is_controller_task(&t.name) => {
-            let active = controller_session(t, controller);
-            let others = t.sessions.len() - usize::from(active.is_some());
-            (others == 0).then_some(SingleRow::Controller(active))
-        }
-        [t] if controller.is_none() && t.sessions.len() == 1 => {
-            let renaming = state
-                .label_edit
-                .as_ref()
-                .is_some_and(|e| e.renames(&p.key, &t.name));
-            (!renaming).then_some(SingleRow::Task(t))
-        }
+    let active = controller_session(p, controller);
+    match (&p.sessions[..], active) {
+        ([], _) => controller.map(|_| SingleRow::Controller(None)),
+        ([_], Some(_)) => Some(SingleRow::Controller(active)),
+        ([s], None) if controller.is_none() => Some(SingleRow::Session(s)),
         _ => None,
     }
 }
 
-/// The session of a `Controller` task the controller row stands for: the running controller's,
-/// else (controller off) the first.
+/// The session the project's controller row stands for: the running controller's, else
+/// (controller off) the first that was one. Found by its id and role, never by its name.
 fn controller_session<'a>(
-    t: &'a TaskNode,
+    p: &'a ProjectNode,
     controller: Option<&(usize, vilicus_client::ControllerInfo)>,
 ) -> Option<&'a SessionRef> {
     match controller {
-        Some((machine, info)) => t
-            .sessions
-            .iter()
-            .find(|s| s.machine == *machine && Some(s.info.id) == info.session),
-        None => t.sessions.first(),
+        Some((machine, info)) => {
+            (p.sessions.iter()).find(|s| s.machine == *machine && Some(s.info.id) == info.session)
+        }
+        None => p.sessions.iter().find(|s| tree::is_controller(&s.info)),
     }
 }
 
@@ -1564,37 +1498,14 @@ fn controller_dot(session: Option<&SessionInfo>) -> tree::Dot {
     }
 }
 
-/// Opens the task's "+ Session" form (on its latest machine when it can start there), or closes
-/// it when open.
-fn toggle_session_form(
-    state: &mut SidebarState,
-    id: FormId,
-    p: &ProjectNode,
-    t: &TaskNode,
-    choices: &[usize],
-    first: usize,
-) {
-    if state.task_form.open.as_ref() == Some(&id) {
-        state.close_task_form();
-    } else {
-        let latest = default_machine(t);
-        let machine = if choices.contains(&latest) {
-            latest
-        } else {
-            first
-        };
-        state.open_task_form(id, &p.name, &t.name, machine);
-    }
-}
-
-/// A one-row project's header line after its colour bar (`rect`): `‹project› · ‹task› ·
+/// A one-row project's header line after its colour bar (`rect`): `‹project› · ‹label› ·
 /// ‹machine›` and the session's status at the right end. Its response, for a click and a menu.
 #[expect(clippy::too_many_arguments, reason = "the sidebar's drawing context")]
 fn single_row_content(
     ui: &mut Ui,
     rect: Rect,
     project: (&str, Option<theme::Rgb>),
-    task: &str,
+    label: &str,
     session: Option<&SessionRef>,
     dot: tree::Dot,
     machines: &[MachineView],
@@ -1625,14 +1536,14 @@ fn single_row_content(
         };
         job.append(project.0.trim(), 0.0, format(14.5, text));
     }
-    let task = privacy::text(ui.ctx(), task);
-    if !task.is_empty() {
-        let task = if job.text.is_empty() {
-            task.into_owned()
+    let label = privacy::text(ui.ctx(), label);
+    if !label.is_empty() {
+        let label = if job.text.is_empty() {
+            label.into_owned()
         } else {
-            format!(" · {task}")
+            format!(" · {label}")
         };
-        job.append(&task, 0.0, format(13.5, theme::TEXT));
+        job.append(&label, 0.0, format(13.5, theme::TEXT));
     }
     let Some(s) = session else {
         paint_line(ui, rect.with_max_x(rect.right() - 20.0), job);
@@ -1653,61 +1564,32 @@ fn single_row_content(
     ))
 }
 
-/// The menu of a project session's row: "Rename task…" (every session of its task, on the
-/// machines that can take it) and "Move to task…" (this session, to another or a new task).
-#[expect(clippy::too_many_arguments, reason = "the sidebar's drawing context")]
-fn session_menu(
+/// "Rename session…" of a session's menu: opens the name field in place of its row.
+fn rename_button(
     ui: &mut Ui,
-    tree: &Tree,
-    p: &ProjectNode,
-    t: &TaskNode,
-    s: &SessionRef,
+    machine: usize,
+    info: &SessionInfo,
     machines: &[MachineView],
     state: &mut SidebarState,
-    action: &mut Option<SidebarAction>,
 ) {
-    let can_rename = !project_form::rename_ops(t, machines).is_empty();
-    let rename = ui
-        .add_enabled(can_rename, Button::new("Rename task…"))
-        .on_disabled_hover_text("None of this task's machines can take it now");
-    if rename.clicked() {
-        state.label_edit = Some(LabelEdit::rename(&p.key, &t.name));
-    }
-    let name = machines.get(s.machine).map_or("?", |v| v.name.as_str());
-    let reason = match machines.get(s.machine).map(project_form::disabled_reason) {
-        Some(None) => None,
-        Some(Some(project_form::OLD_HELPER)) => Some(project_form::OLD_HELPER.to_owned()),
-        _ => Some(format!("{name} is offline")),
+    let reason = match machines.get(machine) {
+        Some(v) => match project_form::disabled_reason(v) {
+            Some(project_form::OLD_HELPER) => Some(project_form::OLD_HELPER.to_owned()),
+            Some(_) => Some(format!("{} is offline", v.name)),
+            None => None,
+        },
+        None => Some("Its machine is gone".to_owned()),
     };
-    ui.add_enabled_ui(reason.is_none(), |ui| {
-        let menu = ui.menu_button("Move to task…", |ui| {
-            let targets = tree::move_targets(tree, &p.key, &t.name);
-            for target in &targets {
-                if ui
-                    .button(truncate(&privacy::text(ui.ctx(), target), 40))
-                    .clicked()
-                {
-                    *action = Some(SidebarAction::Session(SessionAction::MoveTo {
-                        machine: s.machine,
-                        id: s.info.id,
-                        task: target.clone(),
-                    }));
-                }
-            }
-            if !targets.is_empty() {
-                ui.separator();
-            }
-            if ui.button("New task…").clicked() {
-                state.label_edit = Some(LabelEdit::new_task(&p.key, s.machine, s.info.id));
-            }
-        });
-        if let Some(reason) = &reason {
-            menu.response.on_disabled_hover_text(reason);
-        }
-    });
+    let rename = ui.add_enabled(reason.is_none(), Button::new("Rename session…"));
+    if rename.clicked() {
+        state.label_edit = Some(LabelEdit::rename(machine, info));
+    }
+    if let Some(reason) = reason {
+        rename.on_disabled_hover_text(reason);
+    }
 }
 
-/// The session menu's open name field; closing it may ask for its change.
+/// The open "Rename session…" field; closing it may ask for its change.
 fn label_field(
     ui: &mut Ui,
     state: &mut SidebarState,
@@ -1742,7 +1624,7 @@ struct HeaderClicks {
     /// The header line after the colour bar, for a `Fold::Single` project's row.
     rest: Option<Rect>,
     fold: bool,
-    new_task: bool,
+    new_session: bool,
     /// "⋯" → Edit.
     edit: bool,
     /// "⋯" → Remove.
@@ -1750,7 +1632,7 @@ struct HeaderClicks {
 }
 
 /// A project's header row: colour bar (grey without `rgb`), name (a click folds it), and for a
-/// `defined` project `⋯` and, when it can start somewhere, `+` (a new task).
+/// `defined` project `⋯` and, when it can start somewhere, `+` (a new session).
 fn group_header(
     ui: &mut Ui,
     name: &str,
@@ -1814,9 +1696,9 @@ fn group_header(
     }
     if can_start {
         let r = button_rect(rect, right, 24.0);
-        clicks.new_task = ui
+        clicks.new_session = ui
             .place(r, row_button("+"))
-            .on_hover_text("Start a session for a new task")
+            .on_hover_text("Start a session")
             .clicked();
         right = r.left() - 4.0;
     }
@@ -1826,8 +1708,8 @@ fn group_header(
         pos2(right - 4.0, rect.bottom()),
     );
     let hint = match fold {
-        Fold::Open => Some("Hide its tasks"),
-        Fold::Folded(_) => Some("Show its tasks"),
+        Fold::Open => Some("Hide its sessions"),
+        Fold::Folded(_) => Some("Show its sessions"),
         Fold::Fixed => None,
         Fold::Single => {
             // The caller draws the whole line: the name, then the row.
@@ -1860,73 +1742,6 @@ fn group_header(
     clicks
 }
 
-/// A task's row; `+ Session` shows on hover (and while its form is open). True when it was
-/// clicked.
-fn task_row(ui: &mut Ui, task: &TaskNode, can_start: bool, form_open: bool) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let (content, button) = task_row_rects(ui, rect, can_start, form_open);
-    let mut job = LayoutJob::default();
-    job.append(
-        &privacy::text(ui.ctx(), &task.name),
-        0.0,
-        format(13.5, theme::TEXT),
-    );
-    paint_line(
-        ui,
-        Rect::from_min_max(
-            pos2(rect.left() + TASK_INDENT, rect.top()),
-            pos2(content.right() - 4.0, rect.bottom()),
-        ),
-        job,
-    );
-    add_session_button(ui, button)
-}
-
-/// Keep the session hit area and its adjacent button disjoint.
-fn task_row_rects(ui: &Ui, rect: Rect, can_start: bool, form_open: bool) -> (Rect, Option<Rect>) {
-    if can_start && (form_open || ui.rect_contains_pointer(rect)) {
-        let button = button_rect(rect, rect.right(), 70.0);
-        (
-            Rect::from_min_max(rect.min, pos2(button.left() - 4.0, rect.bottom())),
-            Some(button),
-        )
-    } else {
-        (rect, None)
-    }
-}
-
-fn add_session_button(ui: &mut Ui, button: Option<Rect>) -> bool {
-    button.is_some_and(|rect| {
-        ui.place(rect, row_button("+ Session"))
-            .on_hover_text("Start another session for this task")
-            .clicked()
-    })
-}
-
-fn one_session_task_row(
-    ui: &mut Ui,
-    task: &TaskNode,
-    can_start: bool,
-    form_open: bool,
-    machines: &[MachineView],
-    selected: Option<(usize, Uuid)>,
-    action: &mut Option<SidebarAction>,
-) -> (egui::Response, bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let (content, button) = task_row_rects(ui, rect, can_start, form_open);
-    let row = session_row_in(
-        ui,
-        content,
-        &task.sessions[0],
-        TASK_INDENT,
-        Some(&task.name),
-        machines,
-        selected,
-        action,
-    );
-    (row, add_session_button(ui, button))
-}
-
 fn paint_dot(p: &egui::Painter, centre: egui::Pos2, dot: tree::Dot, radius: f32) {
     let color = color(dot.color);
     match dot.shape {
@@ -1948,34 +1763,18 @@ fn paint_dot(p: &egui::Painter, centre: egui::Pos2, dot: tree::Dot, radius: f32)
     }
 }
 
-/// A session's row: status dot, name and ` · ‹machine›` (and ` · exited`); a click selects it.
-/// Its response, for a menu.
+/// A session's row: status dot, `label` (without one its title, dim) and ` · ‹machine›` (and
+/// ` · exited`); a click selects it. Its response, for a menu.
 fn session_row(
     ui: &mut Ui,
     s: &SessionRef,
     indent: f32,
+    label: Option<&str>,
     machines: &[MachineView],
     selected: Option<(usize, Uuid)>,
     action: &mut Option<SidebarAction>,
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    session_row_in(ui, rect, s, indent, None, machines, selected, action)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared drawing context for session and task rows"
-)]
-fn session_row_in(
-    ui: &mut Ui,
-    rect: Rect,
-    s: &SessionRef,
-    indent: f32,
-    task: Option<&str>,
-    machines: &[MachineView],
-    selected: Option<(usize, Uuid)>,
-    action: &mut Option<SidebarAction>,
-) -> egui::Response {
     let is_selected = selected == Some((s.machine, s.info.id));
     let resp = ui.interact(
         rect,
@@ -2001,12 +1800,12 @@ fn session_row_in(
     let name = display_name(&s.info);
     let machine = machines.get(s.machine).map_or("", |v| v.name.as_str());
     let mut job = LayoutJob::default();
-    let text = if is_selected || task.is_some() {
+    let text = if is_selected || label.is_some() {
         theme::TEXT
     } else {
         theme::TEXT_DIM
     };
-    let label = privacy::text(ui.ctx(), task.unwrap_or(&name));
+    let label = privacy::text(ui.ctx(), label.unwrap_or(&name));
     job.append(&label, 0.0, format(13.5, text));
     let mut rest = if label.is_empty() {
         machine.to_owned()
@@ -2034,10 +1833,10 @@ fn session_row_in(
     resp
 }
 
-/// The open task form, `indent` from the left: task name (or the fixed task), machine (a
+/// The open "+" form, `indent` from the left: the session's name, machine (a
 /// choice only with several), command, Start and Cancel, and the error. Start checks the form
 /// and asks the app to send it.
-fn task_form(
+fn session_form(
     ui: &mut Ui,
     project: Option<&ProjectNode>,
     choices: &[usize],
@@ -2046,10 +1845,10 @@ fn task_form(
     indent: i8,
     action: &mut Option<SidebarAction>,
 ) {
-    let Some(id) = state.task_form.open.clone() else {
+    let Some(key) = state.session_form.open.clone() else {
         return;
     };
-    let form = &mut state.task_form;
+    let form = &mut state.session_form;
     let waiting = form.pending.is_some();
     let (mut submit, mut cancel) = (false, false);
     ui.add_space(2.0);
@@ -2065,49 +1864,35 @@ fn task_form(
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.add_enabled_ui(!waiting, |ui| {
-                match &id {
-                    FormId::NewTask(_) => {
-                        let r = privacy::edit(ui, &mut form.task, |value| {
-                            TextEdit::singleline(value)
-                                .id(Id::unique("task form: name"))
-                                .hint_text(format!("Task name (default: {DEFAULT_TASK})"))
-                                .desired_width(f32::INFINITY)
-                        });
-                        submit |= entered(ui, &r);
-                    }
-                    FormId::NewSession(_, task) => {
-                        ui.label(
-                            RichText::new(format!(
-                                "Task: {}",
-                                truncate(&privacy::text(ui.ctx(), task), 34)
-                            ))
-                            .size(12.5)
-                            .color(color(theme::TEXT_DIM)),
-                        );
-                    }
-                }
+                let r = privacy::edit(ui, &mut form.name, |value| {
+                    TextEdit::singleline(value)
+                        .id(Id::unique("session form: name"))
+                        .hint_text("Session name (optional)")
+                        .desired_width(f32::INFINITY)
+                });
+                submit |= entered(ui, &r);
                 machine_choice(ui, form, choices, machines);
                 if let Some(machine) = machines.get(form.machine)
                     && (machine.controllers_feature
                         || machine.codex_sessions
-                        || form.kind == TaskKind::Codex)
+                        || form.kind == LaunchKind::Codex)
                 {
                     ui.horizontal(|ui| {
                         if machine.controllers_feature {
-                            ui.selectable_value(&mut form.kind, TaskKind::Claude, "Claude");
+                            ui.selectable_value(&mut form.kind, LaunchKind::Claude, "Claude");
                         }
                         if machine.codex_sessions {
-                            ui.selectable_value(&mut form.kind, TaskKind::Codex, "Codex");
+                            ui.selectable_value(&mut form.kind, LaunchKind::Codex, "Codex");
                         }
-                        ui.selectable_value(&mut form.kind, TaskKind::Command, "Command");
+                        ui.selectable_value(&mut form.kind, LaunchKind::Command, "Command");
                     });
                 }
-                if effective_kind(form, machines) != TaskKind::Command {
+                if effective_kind(form, machines) != LaunchKind::Command {
                     agent_fields(ui, form, &mut submit);
                 } else {
                     let r = privacy::edit(ui, &mut form.command, |value| {
                         TextEdit::singleline(value)
-                            .id(Id::unique("task form: command"))
+                            .id(Id::unique("session form: command"))
                             .hint_text("Command (empty: a plain shell)")
                             .desired_width(f32::INFINITY)
                     });
@@ -2138,17 +1923,16 @@ fn task_form(
         });
 
     if submit && !waiting {
-        match check_task_form(form, choices) {
+        match check_session_form(form, choices) {
             Err(e) => form.error = Some(e),
             Ok(())
-                if form.kind == TaskKind::Codex
+                if form.kind == LaunchKind::Codex
                     && !machines.get(form.machine).is_some_and(|m| m.codex_sessions) =>
             {
                 form.error = Some("This machine does not support Codex sessions. Choose another machine or launch option.".into());
             }
             Ok(()) => {
                 form.error = None;
-                let key = id.project_key().to_owned();
                 // The helper labels the session with its own name for the project.
                 let project = project
                     .and_then(|p| p.defined_on.iter().find(|(m, _)| *m == form.machine))
@@ -2160,41 +1944,41 @@ fn task_form(
                 let prompt = (!prompt.is_empty()).then(|| prompt.to_owned());
                 let args = form.args.trim().to_owned();
                 let launch = match effective_kind(form, machines) {
-                    TaskKind::Claude => TaskLaunch::Claude(ClaudeSpawn {
+                    LaunchKind::Claude => Launch::Claude(ClaudeSpawn {
                         skip_permissions: form.skip_permissions,
                         prompt,
                         args,
                         from: None,
                     }),
-                    TaskKind::Codex => TaskLaunch::Codex(CodexSpawn {
+                    LaunchKind::Codex => Launch::Codex(CodexSpawn {
                         skip_permissions: form.codex_skip_permissions,
                         prompt,
                         args,
                         from: None,
                     }),
-                    TaskKind::Command => {
+                    LaunchKind::Command => {
                         let command = form.command.trim().to_owned();
-                        state.commands.insert(key, command.clone());
-                        TaskLaunch::Command(command)
+                        state.commands.insert(key.clone(), command.clone());
+                        Launch::Command(command)
                     }
                 };
-                *action = Some(SidebarAction::StartTask {
+                *action = Some(SidebarAction::StartSession {
                     machine: form.machine,
                     project,
-                    task: task_name(form).to_owned(),
+                    name: typed_name(form).to_owned(),
                     launch,
-                    form: id,
+                    form: key,
                 });
             }
         }
     }
     if cancel {
-        state.close_task_form();
+        state.close_session_form();
     }
 }
 
-fn agent_fields(ui: &mut Ui, form: &mut TaskForm, submit: &mut bool) {
-    if form.kind == TaskKind::Claude {
+fn agent_fields(ui: &mut Ui, form: &mut SessionForm, submit: &mut bool) {
+    if form.kind == LaunchKind::Claude {
         ui.checkbox(&mut form.skip_permissions, "Skip permissions");
     } else {
         ui.checkbox(&mut form.codex_skip_permissions, "Skip permissions")
@@ -2202,15 +1986,15 @@ fn agent_fields(ui: &mut Ui, form: &mut TaskForm, submit: &mut bool) {
     }
     let r = privacy::edit(ui, &mut form.prompt, |value| {
         TextEdit::singleline(value)
-            .id(Id::unique("task form: prompt"))
+            .id(Id::unique("session form: prompt"))
             .hint_text("First prompt")
             .desired_width(f32::INFINITY)
     });
     *submit |= entered(ui, &r);
     let r = privacy::edit(ui, &mut form.args, |value| {
         TextEdit::singleline(value)
-            .id(Id::unique("task form: arguments"))
-            .hint_text(if form.kind == TaskKind::Codex {
+            .id(Id::unique("session form: arguments"))
+            .hint_text(if form.kind == LaunchKind::Codex {
                 "Extra arguments for codex"
             } else {
                 "Extra arguments for claude"
@@ -2220,9 +2004,14 @@ fn agent_fields(ui: &mut Ui, form: &mut TaskForm, submit: &mut bool) {
     *submit |= entered(ui, &r);
 }
 
-/// The machine line of the task form: a choice when there are several (or the chosen one
+/// The machine line of the "+" form: a choice when there are several (or the chosen one
 /// can't start it any more), else where it starts.
-fn machine_choice(ui: &mut Ui, form: &mut TaskForm, choices: &[usize], machines: &[MachineView]) {
+fn machine_choice(
+    ui: &mut Ui,
+    form: &mut SessionForm,
+    choices: &[usize],
+    machines: &[MachineView],
+) {
     let name = |m: usize| machines.get(m).map_or("?", |v| v.name.as_str());
     let dim = |text: String| RichText::new(text).size(12.5).color(color(theme::TEXT_DIM));
     match choices {
@@ -2238,7 +2027,7 @@ fn machine_choice(ui: &mut Ui, form: &mut TaskForm, choices: &[usize], machines:
             } else {
                 "Choose a machine".to_owned()
             };
-            ComboBox::from_id_salt("task form: machine")
+            ComboBox::from_id_salt("session form: machine")
                 .selected_text(shown)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
@@ -2776,7 +2565,7 @@ mod tests {
     use vilicus_client::{ConnState, DesktopState, Outcome, ProjectInfo};
 
     use super::*;
-    use crate::tree::{MachineView, ProjectNode, SessionRef, TaskNode, Tree};
+    use crate::tree::{MachineView, ProjectNode, SessionRef, Tree};
 
     fn info(title: &str, command: &str) -> SessionInfo {
         SessionInfo {
@@ -2876,19 +2665,19 @@ mod tests {
     fn project(
         name: &str,
         defined_on: Vec<(usize, ProjectInfo)>,
-        tasks: Vec<TaskNode>,
+        sessions: Vec<SessionRef>,
     ) -> ProjectNode {
         ProjectNode {
             key: name.trim().to_lowercase(),
             name: name.into(),
             color: (!defined_on.is_empty()).then_some([124, 108, 242]),
             defined_on,
-            tasks,
+            sessions,
         }
     }
 
     #[test]
-    fn task_machines_are_online_feature_machines_with_a_folder() {
+    fn session_machines_are_online_feature_machines_with_a_folder() {
         let machines = [
             machine("a", true, true),
             machine("offline", false, true),
@@ -2909,44 +2698,30 @@ mod tests {
             ],
             vec![],
         );
-        assert_eq!(task_machines(&p, &machines), [0, 4]);
-        assert!(task_machines(&project("old-client", vec![], vec![]), &machines).is_empty());
+        assert_eq!(session_machines(&p, &machines), [0, 4]);
+        assert!(session_machines(&project("old-client", vec![], vec![]), &machines).is_empty());
     }
 
     #[test]
-    fn default_machine_is_the_latest_sessions() {
-        let task = TaskNode {
-            name: "Login bug".into(),
-            sessions: vec![at(1, 10), at(2, 30), at(0, 20)],
-        };
-        assert_eq!(default_machine(&task), 2);
-        let one = TaskNode {
-            name: "x".into(),
-            sessions: vec![at(3, 5)],
-        };
-        assert_eq!(default_machine(&one), 3);
-    }
-
-    #[test]
-    fn check_task_form_rules() {
-        let form = |task: &str, machine: usize| TaskForm {
-            open: Some(FormId::NewTask("acme".into())),
-            task: task.into(),
+    fn check_session_form_rules() {
+        let form = |name: &str, machine: usize| SessionForm {
+            open: Some("acme".into()),
+            name: name.into(),
             machine,
-            ..TaskForm::default()
+            ..SessionForm::default()
         };
-        assert_eq!(check_task_form(&form("Login bug", 1), &[0, 1]), Ok(()));
-        assert_eq!(check_task_form(&form(&"x".repeat(40), 0), &[0]), Ok(()));
+        assert_eq!(check_session_form(&form("Login bug", 1), &[0, 1]), Ok(()));
+        assert_eq!(check_session_form(&form(&"x".repeat(40), 0), &[0]), Ok(()));
         // Characters, not bytes, and counted after trimming.
-        assert_eq!(check_task_form(&form(&"é".repeat(40), 0), &[0]), Ok(()));
-        assert_eq!(check_task_form(&form(" Login bug  ", 0), &[0]), Ok(()));
+        assert_eq!(check_session_form(&form(&"é".repeat(40), 0), &[0]), Ok(()));
+        assert_eq!(check_session_form(&form(" Login bug  ", 0), &[0]), Ok(()));
 
-        // No name: the default one.
-        assert_eq!(check_task_form(&form("", 0), &[0]), Ok(()));
-        assert_eq!(check_task_form(&form("   ", 0), &[0]), Ok(()));
-        assert!(check_task_form(&form(&"x".repeat(41), 0), &[0]).is_err());
-        assert!(check_task_form(&form("ok", 2), &[0, 1]).is_err());
-        assert!(check_task_form(&form("ok", 0), &[]).is_err());
+        // The name is optional.
+        assert_eq!(check_session_form(&form("", 0), &[0]), Ok(()));
+        assert_eq!(check_session_form(&form("   ", 0), &[0]), Ok(()));
+        assert!(check_session_form(&form(&"x".repeat(41), 0), &[0]).is_err());
+        assert!(check_session_form(&form("ok", 2), &[0, 1]).is_err());
+        assert!(check_session_form(&form("ok", 0), &[]).is_err());
     }
 
     /// The session selected when the form in `waiting` pressed Start.
@@ -2954,10 +2729,10 @@ mod tests {
 
     /// A form waiting for request 7 on machine 1, started while `SHOWN` was selected.
     fn waiting(state: &mut SidebarState) {
-        state.open_task_form(FormId::NewTask("acme".into()), "Acme", "", 1);
-        state.task_form.task = "Login bug".into();
-        state.started(FormId::NewTask("acme".into()), 1, 7, SHOWN);
-        assert_eq!(state.task_form.pending, Some((1, 7)));
+        state.open_session_form("acme", "Acme", 1);
+        state.session_form.name = "Login bug".into();
+        state.started("acme".into(), 1, 7, SHOWN);
+        assert_eq!(state.session_form.pending, Some((1, 7)));
     }
 
     #[test]
@@ -2972,13 +2747,13 @@ mod tests {
             state.take_answers(0, &mut outcomes, &mut spawned, SHOWN),
             None
         );
-        assert_eq!(state.task_form.pending, Some((1, 7)));
+        assert_eq!(state.session_form.pending, Some((1, 7)));
 
         assert_eq!(
             state.take_answers(1, &mut outcomes, &mut spawned, SHOWN),
             Some(id)
         );
-        assert!(state.task_form.open.is_none(), "closed");
+        assert!(state.session_form.open.is_none(), "closed");
         assert!(outcomes.is_empty(), "taken");
         assert_eq!(
             spawned, None,
@@ -2999,7 +2774,7 @@ mod tests {
             state.take_answers(1, &mut outcomes, &mut spawned, chosen),
             None
         );
-        assert!(state.task_form.open.is_none(), "closed all the same");
+        assert!(state.session_form.open.is_none(), "closed all the same");
         assert!(outcomes.is_empty(), "taken");
         assert_eq!(spawned, None, "nor selected later through `spawned`");
     }
@@ -3031,10 +2806,10 @@ mod tests {
             state.take_answers(1, &mut outcomes, &mut spawned, SHOWN),
             None
         );
-        assert_eq!(state.task_form.open, Some(FormId::NewTask("acme".into())));
-        assert_eq!(state.task_form.pending, None, "no longer Starting…");
-        assert_eq!(state.task_form.error.as_deref(), Some(message));
-        assert_eq!(state.task_form.task, "Login bug", "kept for another try");
+        assert_eq!(state.session_form.open, Some("acme".into()));
+        assert_eq!(state.session_form.pending, None, "no longer Starting…");
+        assert_eq!(state.session_form.error.as_deref(), Some(message));
+        assert_eq!(state.session_form.name, "Login bug", "kept for another try");
         assert!(outcomes.is_empty());
     }
 
@@ -3044,16 +2819,11 @@ mod tests {
             let mut state = SidebarState::default();
             waiting(&mut state);
             if reopen {
-                state.open_task_form(
-                    FormId::NewSession("acme".into(), "Login bug".into()),
-                    "Acme",
-                    "Login bug",
-                    0,
-                );
+                state.open_session_form("globex", "Globex", 0);
             } else {
-                state.close_task_form();
+                state.close_session_form();
             }
-            assert_eq!(state.task_form.pending, None);
+            assert_eq!(state.session_form.pending, None);
             let id = Uuid::from_u128(42);
             let mut outcomes = HashMap::from([(7, Outcome::Spawned(id)), (8, Outcome::Done)]);
             let mut spawned = Some(id);
@@ -3065,28 +2835,28 @@ mod tests {
             assert!(!outcomes.contains_key(&7), "taken, so the map doesn't grow");
             assert!(outcomes.contains_key(&8), "not this window's form's");
             assert!(state.abandoned.is_empty());
-            assert_eq!(state.task_form.open.is_some(), reopen);
+            assert_eq!(state.session_form.open.is_some(), reopen);
         }
     }
 
     #[test]
     fn a_start_for_a_form_no_longer_open_is_abandoned() {
         let mut state = SidebarState::default();
-        state.started(FormId::NewTask("acme".into()), 0, 3, None);
-        assert_eq!(state.task_form.pending, None);
+        state.started("acme".into(), 0, 3, None);
+        assert_eq!(state.session_form.pending, None);
         assert_eq!(state.abandoned, [(0, 3)]);
     }
 
     #[test]
     fn the_form_remembers_the_command_per_project() {
         let mut state = SidebarState::default();
-        state.open_task_form(FormId::NewTask("acme".into()), "Acme", "", 0);
-        assert_eq!(state.task_form.command, "claude");
+        state.open_session_form("acme", "Acme", 0);
+        assert_eq!(state.session_form.command, "claude");
         state.commands.insert("acme".into(), "codex".into());
-        state.open_task_form(FormId::NewTask("acme".into()), "Acme", "", 0);
-        assert_eq!(state.task_form.command, "codex");
-        state.open_task_form(FormId::NewTask("globex".into()), "Globex", "", 0);
-        assert_eq!(state.task_form.command, "claude");
+        state.open_session_form("acme", "Acme", 0);
+        assert_eq!(state.session_form.command, "codex");
+        state.open_session_form("globex", "Globex", 0);
+        assert_eq!(state.session_form.command, "claude");
     }
 
     fn sample() -> (Tree, Vec<MachineView>) {
@@ -3097,20 +2867,14 @@ mod tests {
         let acme = project(
             "Acme",
             vec![(0, pinfo("Acme", r"C:\Work\Acme"))],
-            vec![TaskNode {
-                name: "Login bug".into(),
-                sessions: vec![at(0, 1), at(0, 2)],
-            }],
+            vec![at(0, 1), at(0, 2)],
         );
         let old = project(
             "old-client",
             vec![],
-            vec![TaskNode {
-                name: "Untitled".into(),
-                sessions: vec![SessionRef {
-                    machine: 0,
-                    info: session(3, Some("old-client"), None),
-                }],
+            vec![SessionRef {
+                machine: 0,
+                info: session(3, Some("old-client"), None),
             }],
         );
         let mut exited = session(4, None, None);
@@ -3144,10 +2908,7 @@ mod tests {
             ..Default::default()
         };
         let notes = ["Couldn't set up start at logon: denied".to_owned()];
-        let selected = tree
-            .projects
-            .first()
-            .map(|p| (0, p.tasks[0].sessions[0].info.id));
+        let selected = tree.projects.first().map(|p| (0, p.sessions[0].info.id));
         let mut actions = Vec::new();
         // egui may run more than one pass.
         ctx.run_ui(raw, |ui| {
@@ -3402,7 +3163,7 @@ mod tests {
     }
 
     #[test]
-    fn plus_task_opens_the_form_and_start_asks_for_the_session() {
+    fn plus_opens_the_form_and_start_asks_for_the_session() {
         let ctx = egui::Context::default();
         let (tree, machines) = sample();
         let mut state = SidebarState {
@@ -3414,46 +3175,46 @@ mod tests {
         let (actions, shapes) =
             frames_with(&ctx, &tree, &machines, &mut state, click_at(plus.center()));
         assert!(actions.is_empty());
-        assert_eq!(state.task_form.open, Some(FormId::NewTask("acme".into())));
-        assert_eq!(state.task_form.machine, 0);
+        assert_eq!(state.session_form.open, Some("acme".into()));
+        assert_eq!(state.session_form.machine, 0);
 
-        // Start without a name: the task is called ".".
+        // Start without a name: "." on the wire, which every helper takes.
         let start = find_text(&shapes, "Start").expect("Start is drawn");
         let (actions, _) =
             frames_with(&ctx, &tree, &machines, &mut state, click_at(start.center()));
         assert!(
             matches!(
                 actions.as_slice(),
-                [SidebarAction::StartTask { machine: 0, project, task, .. }]
-                    if project == "Acme" && task == "."
+                [SidebarAction::StartSession { machine: 0, project, name, .. }]
+                    if project == "Acme" && name == "."
             ),
             "{actions:?}"
         );
-        assert_eq!(state.task_form.error, None);
+        assert_eq!(state.session_form.error, None);
 
-        let name = find_text(&shapes, "Task name (default: .)").expect("the name field's hint");
+        let name = find_text(&shapes, "Session name (optional)").expect("the name field's hint");
         let mut typing = click_at(name.center());
         typing.push(vec![egui::Event::Text("Login bug".into())]);
         typing.push(vec![]);
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, typing);
-        assert_eq!(state.task_form.task, "Login bug");
+        assert_eq!(state.session_form.name, "Login bug");
         let start = find_text(&shapes, "Start").expect("Start is drawn");
         let (actions, _) =
             frames_with(&ctx, &tree, &machines, &mut state, click_at(start.center()));
         match actions.as_slice() {
             [
-                SidebarAction::StartTask {
+                SidebarAction::StartSession {
                     machine: 0,
                     project,
-                    task,
-                    launch: TaskLaunch::Command(command),
-                    form: FormId::NewTask(key),
+                    name,
+                    launch: Launch::Command(command),
+                    form: key,
                 },
             ] => {
                 assert_eq!(
                     (
                         project.as_str(),
-                        task.as_str(),
+                        name.as_str(),
                         command.as_str(),
                         key.as_str()
                     ),
@@ -3462,7 +3223,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(state.task_form.error, None);
+        assert_eq!(state.session_form.error, None);
         assert_eq!(
             state.commands.get("acme").map(String::as_str),
             Some("claude")
@@ -3485,7 +3246,7 @@ mod tests {
         }
     }
 
-    /// Opens "+ Task" of Acme, types the task name `Login bug`, and returns the shapes of the
+    /// Opens "+" of Acme, types the session name `Login bug`, and returns the shapes of the
     /// frame after, with the form open.
     fn open_form_with_name(
         ctx: &egui::Context,
@@ -3496,7 +3257,7 @@ mod tests {
         let (_, shapes) = frames_with(ctx, tree, machines, state, vec![vec![]]);
         let plus = find_text(&shapes, "+").expect("+ is drawn");
         let (_, shapes) = frames_with(ctx, tree, machines, state, click_at(plus.center()));
-        let name = find_text(&shapes, "Task name (default: .)").expect("the name field's hint");
+        let name = find_text(&shapes, "Session name (optional)").expect("the name field's hint");
         let mut typing = click_at(name.center());
         typing.push(vec![egui::Event::Text("Login bug".into())]);
         typing.push(vec![]);
@@ -3504,7 +3265,7 @@ mod tests {
     }
 
     #[test]
-    fn the_task_form_starts_claude_by_default_with_skip_permissions() {
+    fn the_session_form_starts_claude_by_default_with_skip_permissions() {
         let ctx = egui::Context::default();
         let (tree, mut machines) = sample();
         machines[0].controllers_feature = true;
@@ -3523,13 +3284,13 @@ mod tests {
             frames_with(&ctx, &tree, &machines, &mut state, click_at(start.center()));
         match actions.as_slice() {
             [
-                SidebarAction::StartTask {
-                    task,
-                    launch: TaskLaunch::Claude(claude),
+                SidebarAction::StartSession {
+                    name,
+                    launch: Launch::Claude(claude),
                     ..
                 },
             ] => {
-                assert_eq!(task, "Login bug");
+                assert_eq!(name, "Login bug");
                 assert_eq!(
                     claude,
                     &vilicus_client::ClaudeSpawn {
@@ -3547,7 +3308,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_tasks_skip_permissions_by_default() {
+    fn codex_sessions_skip_permissions_by_default() {
         let ctx = egui::Context::default();
         let (tree, mut machines) = sample();
         machines[0].controllers_feature = true;
@@ -3556,15 +3317,15 @@ mod tests {
         let shapes = open_form_with_name(&ctx, &tree, &machines, &mut state);
         let codex = find_text(&shapes, "Codex").unwrap();
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, click_at(codex.center()));
-        assert!(state.task_form.skip_permissions);
-        assert!(state.task_form.codex_skip_permissions);
+        assert!(state.session_form.skip_permissions);
+        assert!(state.session_form.codex_skip_permissions);
         let start = find_text(&shapes, "Start").unwrap();
         let skip = find_text(&shapes, "Skip permissions").unwrap();
         let started = |actions: &[SidebarAction]| match actions {
             [
-                SidebarAction::StartTask {
+                SidebarAction::StartSession {
                     launch:
-                        TaskLaunch::Codex(CodexSpawn {
+                        Launch::Codex(CodexSpawn {
                             skip_permissions, ..
                         }),
                     ..
@@ -3585,11 +3346,18 @@ mod tests {
         let (actions, _) =
             frames_with(&ctx, &tree, &machines, &mut state, click_at(start.center()));
         assert!(actions.is_empty());
-        assert!(state.task_form.error.as_deref().unwrap().contains("Codex"));
+        assert!(
+            state
+                .session_form
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Codex")
+        );
     }
 
     #[test]
-    fn the_task_form_offers_only_a_command_without_controllers() {
+    fn the_session_form_offers_only_a_command_without_controllers() {
         let ctx = egui::Context::default();
         let (tree, machines) = sample();
         assert!(!machines[0].controllers_feature);
@@ -3603,8 +3371,8 @@ mod tests {
             frames_with(&ctx, &tree, &machines, &mut state, click_at(start.center()));
         match actions.as_slice() {
             [
-                SidebarAction::StartTask {
-                    launch: TaskLaunch::Command(command),
+                SidebarAction::StartSession {
+                    launch: Launch::Command(command),
                     ..
                 },
             ] => {
@@ -3620,7 +3388,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut tree, mut machines) = sample();
         machines[0].controllers_feature = true;
-        let sessions = &mut tree.projects[0].tasks[0].sessions;
+        let sessions = &mut tree.projects[0].sessions;
         sessions[0].info.claude = Some(claude_info(S::Working));
         sessions[1].info.claude = Some(claude_info(S::Waiting));
         let mut state = state_for(&machines);
@@ -3648,7 +3416,7 @@ mod tests {
     #[test]
     fn the_sidebar_and_rail_dots_follow_shell_activity() {
         let (mut tree, machines) = sample();
-        let sessions = &mut tree.projects[0].tasks[0].sessions;
+        let sessions = &mut tree.projects[0].sessions;
         sessions[0].info.busy = Some(true);
         sessions[1].info.busy = Some(false);
         let mut state = state_for(&machines);
@@ -3755,10 +3523,10 @@ mod tests {
     }
 
     #[test]
-    fn hide_names_button_masks_projects_and_preserves_task_targets() {
+    fn hide_names_button_masks_projects_and_preserves_the_forms_target() {
         let ctx = egui::Context::default();
         let (mut tree, machines) = sample();
-        tree.projects[0].tasks[0].sessions[0].info.title = "ACME build".into();
+        tree.projects[0].sessions[0].info.title = "ACME build".into();
         let mut state = state_for(&machines);
         let buttons = button_bounds(&ctx, vec2(260.0, 700.0), |ui| {
             show(ui, &tree, &machines, &mut state, None, &[], false);
@@ -3777,7 +3545,7 @@ mod tests {
         ] {
             assert!(find_text(&shapes, raw).is_none());
         }
-        assert!(find_text(&shapes, "build · Remote PC").is_some());
+        assert!(find_text(&shapes, "Login bug · build · Remote PC").is_some());
         assert_eq!(
             rail_tooltip(&ctx, Some(("Acme", "Login bug")), "fix Acme", "Remote PC"),
             "Login bug › fix · Remote PC"
@@ -3786,7 +3554,7 @@ mod tests {
         draw(click_at(task.center()));
         let shapes = draw(click_at(eye));
         assert!(find_text(&shapes, "Acme").is_some());
-        assert_eq!(state.task_form.project, "Acme");
+        assert_eq!(state.session_form.project, "Acme");
         assert!(!state.hide_project_names);
     }
 
@@ -3834,25 +3602,33 @@ mod tests {
 
     fn with_invoices() -> (Tree, Vec<MachineView>) {
         let (mut tree, machines) = sample();
-        tree.projects[0].tasks.push(TaskNode {
-            name: "Invoices".into(),
-            sessions: vec![at(0, 9)],
+        tree.projects[0].sessions.push(SessionRef {
+            machine: 0,
+            info: session(9, Some("Acme"), Some("Invoices")),
         });
         (tree, machines)
     }
 
     #[test]
-    fn a_task_with_one_session_is_one_row() {
+    fn a_projects_sessions_are_rows_of_their_own() {
         let ctx = egui::Context::default();
-        let (tree, machines) = with_invoices();
+        let (mut tree, machines) = with_invoices();
+        tree.projects[0].sessions.push(SessionRef {
+            machine: 0,
+            info: session(10, Some("Acme"), Some(".")),
+        });
         let mut state = state_for(&machines);
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
-        let row = find_text(&shapes, "Invoices · Remote PC").expect("combined task and session");
-        assert!(find_text(&shapes, "Invoices").is_none());
-        assert!(find_text(&shapes, "Login bug").is_some());
-        // The two Login bug sessions and the plain shell still have their own rows.
-        assert_eq!(shapes_text_count(&shapes, "claude · Remote PC"), 3);
-        let id = tree.projects[0].tasks[1].sessions[0].info.id;
+        let row = find_text(&shapes, "Invoices · Remote PC").expect("the name and the machine");
+        assert!(find_text(&shapes, "Login bug").is_none(), "no task row");
+        // Two sessions of one name: their titles tell them apart.
+        assert_eq!(
+            shapes_text_count(&shapes, "Login bug · claude · Remote PC"),
+            2
+        );
+        // The session without a name shows its title, like the plain shell under "Other".
+        assert_eq!(shapes_text_count(&shapes, "claude · Remote PC"), 2);
+        let id = tree.projects[0].sessions[2].info.id;
         let (actions, _) = frames_with(&ctx, &tree, &machines, &mut state, click_at(row.center()));
         assert!(
             matches!(actions.as_slice(), [SidebarAction::Select(0, selected)] if *selected == id)
@@ -3867,7 +3643,7 @@ mod tests {
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
         let row = find_text(&shapes, "Invoices · Remote PC").unwrap();
         let click = || click_with_button(row.center(), egui::PointerButton::Middle);
-        let id = tree.projects[0].tasks[1].sessions[0].info.id;
+        let id = tree.projects[0].sessions[2].info.id;
         let (actions, _) = frames_with(&ctx, &tree, &machines, &mut state, click());
         assert!(matches!(actions.as_slice(), [SidebarAction::Close(0, target)] if *target == id));
 
@@ -3877,246 +3653,169 @@ mod tests {
     }
 
     #[test]
-    fn plus_session_on_a_one_session_row_opens_its_form() {
-        let ctx = egui::Context::default();
-        let (tree, machines) = with_invoices();
-        let mut state = state_for(&machines);
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
-        let row = find_text(&shapes, "Invoices · Remote PC").unwrap();
-        assert!(find_text(&shapes, "+ Session").is_none());
-        let (_, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            vec![vec![egui::Event::PointerMoved(row.center())], vec![]],
-        );
-        let add = find_text(&shapes, "+ Session").unwrap();
-        let (actions, _) = frames_with(&ctx, &tree, &machines, &mut state, click_at(add.center()));
-        assert!(actions.is_empty());
-        assert_eq!(
-            state.task_form.open,
-            Some(FormId::NewSession("acme".into(), "Invoices".into()))
-        );
-        let (_, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            vec![vec![egui::Event::PointerMoved(Pos2::ZERO)], vec![]],
-        );
-        assert!(find_text(&shapes, "+ Session").is_some());
-    }
-
-    #[test]
-    fn a_one_session_rows_menu_offers_rename_and_move() {
-        let ctx = egui::Context::default();
-        let (tree, machines) = with_invoices();
-        let mut state = state_for(&machines);
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
-        let row = find_text(&shapes, "Invoices · Remote PC").unwrap();
-        let (_, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            right_click_at(row.center()),
-        );
-        assert!(find_text(&shapes, "Move to task…").is_some());
-        let rename = find_text(&shapes, "Rename task…").unwrap();
-        let (_, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            click_at(rename.center()),
-        );
-        assert!(
-            state
-                .label_edit
-                .as_ref()
-                .unwrap()
-                .renames("acme", "Invoices")
-        );
-        assert!(find_text(&shapes, "Invoices · Remote PC").is_none());
-    }
-
-    #[test]
-    fn a_one_session_task_that_exited_shows_so() {
+    fn a_session_that_exited_shows_so() {
         let ctx = egui::Context::default();
         let (mut tree, machines) = with_invoices();
-        tree.projects[0].tasks[1].sessions[0].info.status = SessionStatus::Exited { code: 0 };
-        let (_, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state_for(&machines),
-            vec![vec![]],
-        );
+        tree.projects[0].sessions[2].info.status = SessionStatus::Exited { code: 0 };
+        let mut state = state_for(&machines);
+        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
         assert!(find_text(&shapes, "Invoices · Remote PC · exited").is_some());
     }
 
-    #[test]
-    fn a_project_sessions_menu_renames_its_task_and_moves_the_session() {
-        let ctx = egui::Context::default();
-        let (tree, machines) = with_invoices();
-        let mut state = state_for(&machines);
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
-        // The first row is Acme › Login bug's first session.
-        let row = find_text(&shapes, "claude · Remote PC").expect("the session row");
-        let (actions, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            right_click_at(row.center()),
-        );
-        assert!(actions.is_empty());
-        let rename = find_text(&shapes, "Rename task…").expect("Rename task… is offered");
-        assert!(find_text(&shapes, "Move to task…").is_some());
+    /// Right-clicks the row reading `row` and picks "Rename session…"; the shapes after.
+    fn open_rename(
+        ctx: &egui::Context,
+        tree: &Tree,
+        machines: &[MachineView],
+        state: &mut SidebarState,
+        row: &str,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let (_, shapes) = frames_with(ctx, tree, machines, state, vec![vec![], vec![]]);
+        let at = find_text(&shapes, row).unwrap_or_else(|| panic!("no row {row}"));
+        let (_, shapes) = frames_with(ctx, tree, machines, state, right_click_at(at.center()));
+        let rename = find_text(&shapes, "Rename session…").expect("Rename session… is offered");
+        frames_with(ctx, tree, machines, state, click_at(rename.center())).1
+    }
 
-        frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            click_at(rename.center()),
-        );
-        let edit = state.label_edit.as_mut().expect("the name field is open");
-        assert!(edit.renames("acme", "Login bug"));
-        assert_eq!(edit.text, "Login bug");
-        edit.text = "Sign-in bug".into();
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
+    /// Submits the open name field with `text`; what the sidebar asked for.
+    fn submit_name(
+        ctx: &egui::Context,
+        tree: &Tree,
+        machines: &[MachineView],
+        state: &mut SidebarState,
+        text: &str,
+    ) -> Vec<SidebarAction> {
+        state
+            .label_edit
+            .as_mut()
+            .expect("the name field is open")
+            .text = text.into();
+        let (_, shapes) = frames_with(ctx, tree, machines, state, vec![vec![]]);
         let button = find_text(&shapes, "Rename").expect("the field's Rename");
-        let (actions, _) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            click_at(button.center()),
-        );
-        match actions.as_slice() {
-            [SidebarAction::Session(SessionAction::RenameTask { project, task, to })] => {
-                assert_eq!(
-                    (project.as_str(), task.as_str(), to.as_str()),
-                    ("acme", "Login bug", "Sign-in bug")
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(state.label_edit, None);
+        frames_with(ctx, tree, machines, state, click_at(button.center())).0
+    }
 
-        // Move to another task of the project...
-        let (_, shapes) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            right_click_at(row.center()),
-        );
-        let menu = find_text(&shapes, "Move to task…").unwrap();
-        let mut hover = vec![vec![egui::Event::PointerMoved(menu.center())], vec![]];
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, hover.clone());
-        let target = find_text(&shapes, "Invoices").expect("the other task is offered");
-        assert!(find_text(&shapes, "New task…").is_some());
-        // Reach the submenu without leaving the menu: along the "Move to task…" row.
-        hover = vec![
-            vec![egui::Event::PointerMoved(egui::pos2(
-                target.center().x,
-                menu.center().y,
-            ))],
-            vec![],
-        ];
-        frames_with(&ctx, &tree, &machines, &mut state, hover);
-        let (actions, _) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            click_at(target.center()),
-        );
-        let first = tree.projects[0].tasks[0].sessions[0].info.id;
-        match actions.as_slice() {
-            [
-                SidebarAction::Session(SessionAction::MoveTo {
-                    machine: 0,
-                    id,
-                    task,
-                }),
-            ] => {
-                assert_eq!((*id, task.as_str()), (first, "Invoices"));
-            }
-            other => panic!("{other:?}"),
-        }
+    fn renames_to(actions: &[SidebarAction], target: Uuid, to: &str) -> bool {
+        matches!(
+            actions,
+            [SidebarAction::Session(SessionAction::Rename { machine: 0, id, name })]
+                if *id == target && name == to
+        )
     }
 
     #[test]
-    fn a_new_task_from_the_menu_moves_the_session() {
+    fn a_rename_is_for_the_clicked_session_also_among_others_of_its_name() {
         let ctx = egui::Context::default();
-        let (tree, machines) = sample();
+        let (mut tree, machines) = with_invoices();
+        // Two sessions named "Login bug"; the second has a title of its own.
+        tree.projects[0].sessions[1].info.title = "tests".into();
+        let second = tree.projects[0].sessions[1].info.id;
         let mut state = state_for(&machines);
-        let first = tree.projects[0].tasks[0].sessions[0].info.id;
-        state.label_edit = Some(LabelEdit::new_task("acme", 0, first));
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
+        let row = "Login bug · tests · Remote PC";
+        let shapes = open_rename(&ctx, &tree, &machines, &mut state, row);
         assert!(
-            find_text(&shapes, "New task name").is_some(),
-            "the field's hint"
+            find_text(&shapes, row).is_none(),
+            "the field takes its place"
         );
-        // An empty name says why and sends nothing.
-        let button = find_text(&shapes, "Move").expect("the field's Move");
-        let (actions, _) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            click_at(button.center()),
-        );
-        assert!(actions.is_empty());
-        let edit = state.label_edit.as_mut().unwrap();
-        assert_eq!(edit.error.as_deref(), Some("Name the task"));
-        edit.text = "Invoices".into();
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
-        let button = find_text(&shapes, "Move").unwrap();
-        let (actions, _) = frames_with(
-            &ctx,
-            &tree,
-            &machines,
-            &mut state,
-            click_at(button.center()),
-        );
-        assert!(
-            matches!(
-                actions.as_slice(),
-                [SidebarAction::Session(SessionAction::MoveTo { machine: 0, id, task })]
-                    if *id == first && task == "Invoices"
-            ),
-            "{actions:?}"
-        );
+        assert!(find_text(&shapes, "Login bug · claude · Remote PC").is_some());
+        assert_eq!(state.label_edit.as_ref().unwrap().text, "Login bug");
+        let actions = submit_name(&ctx, &tree, &machines, &mut state, "Sign-in bug");
+        assert!(renames_to(&actions, second, "Sign-in bug"), "{actions:?}");
         assert_eq!(state.label_edit, None);
 
-        // A field whose session left the tree closes.
-        state.label_edit = Some(LabelEdit::new_task("acme", 0, Uuid::from_u128(999)));
+        // An empty name goes back to the title.
+        open_rename(&ctx, &tree, &machines, &mut state, row);
+        let actions = submit_name(&ctx, &tree, &machines, &mut state, " ");
+        assert!(renames_to(&actions, second, "."), "{actions:?}");
+
+        // A field whose session was closed meanwhile closes.
+        open_rename(&ctx, &tree, &machines, &mut state, row);
+        tree.projects[0].sessions.remove(1);
         frames_with(&ctx, &tree, &machines, &mut state, vec![vec![]]);
         assert_eq!(state.label_edit, None);
     }
 
     #[test]
-    fn the_name_field_keeps_the_keyboard_while_plus_session_shows_above_it() {
+    fn a_rename_needs_its_machine() {
         let ctx = egui::Context::default();
-        let (tree, machines) = sample();
+        let (tree, mut machines) = with_invoices();
+        machines[0].online = false;
         let mut state = state_for(&machines);
-        let first = tree.projects[0].tasks[0].sessions[0].info.id;
-        state.label_edit = Some(LabelEdit::new_task("acme", 0, first));
-        let typing = |text: &str| vec![vec![egui::Event::Text(text.into())], vec![]];
+        open_rename(&ctx, &tree, &machines, &mut state, "Invoices · Remote PC");
+        assert_eq!(state.label_edit, None, "the menu entry is disabled");
+    }
+
+    #[test]
+    fn controllers_are_renamed_from_their_rows_and_stay_marked() {
+        let ctx = egui::Context::default();
+        let (mut tree, mut machines) = tree_with_controller();
+        let id = tree.projects[0].sessions[2].info.id;
+        let mut state = state_for(&machines);
+        open_rename(
+            &ctx,
+            &tree,
+            &machines,
+            &mut state,
+            "Controller · claude · Remote PC",
+        );
+        let actions = submit_name(&ctx, &tree, &machines, &mut state, "Release boss");
+        assert!(renames_to(&actions, id, "Release boss"), "{actions:?}");
+        tree.projects[0].sessions[2].info.task = Some("Release boss".into());
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
+        let row = find_text(&shapes, "Release boss · controller · claude · Remote PC")
+            .expect("still the controller's row");
+        let first = find_text(&shapes, "Login bug · claude · Remote PC").unwrap();
+        assert!(row.top() < first.top(), "and still first");
+
+        // The only row of a folded project is still renamed in place.
+        tree.projects[0].sessions.drain(..2);
+        state.collapsed.insert("acme".into());
+        let one_line = "Acme · Release boss · controller · Remote PC";
+        open_rename(&ctx, &tree, &machines, &mut state, one_line);
+        let actions = submit_name(&ctx, &tree, &machines, &mut state, "");
+        assert!(renames_to(&actions, id, "."), "{actions:?}");
+
+        // The root controller.
+        let mut root = session(77, None, Some("Chief"));
+        root.claude = Some(vilicus_client::ClaudeInfo {
+            role: vilicus_client::ClaudeRole::Root,
+            ..claude_info(vilicus_client::ClaudeState::Idle)
+        });
+        let root_id = root.id;
+        machines[0].sessions = vec![root.clone()];
+        machines[0]
+            .controllers
+            .push(controller_info(None, true, Some(root_id)));
+        tree.other.push(SessionRef {
+            machine: 0,
+            info: root,
+        });
+        let row = "◆ Chief · root controller · claude · Remote PC";
+        open_rename(&ctx, &tree, &machines, &mut state, row);
+        let actions = submit_name(&ctx, &tree, &machines, &mut state, "Overseer");
+        assert!(renames_to(&actions, root_id, "Overseer"), "{actions:?}");
+    }
+
+    #[test]
+    fn the_name_field_keeps_the_keyboard_while_the_rows_change() {
+        let ctx = egui::Context::default();
+        let (mut tree, machines) = sample();
+        let mut state = state_for(&machines);
+        let first = &tree.projects[0].sessions[0];
+        state.label_edit = Some(LabelEdit::rename(0, &first.info));
+        state.label_edit.as_mut().unwrap().text.clear();
+        let typing = |text: &str| vec![vec![egui::Event::Text(text.into())], vec![]];
+        frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
         frames_with(&ctx, &tree, &machines, &mut state, typing("Inv"));
         assert_eq!(state.label_edit.as_ref().unwrap().text, "Inv");
-
-        // Hovering the task row shows its "+ Session" above the field.
-        let task = find_text(&shapes, "Login bug").expect("the task row");
-        let hover = vec![vec![egui::Event::PointerMoved(task.center())], vec![]];
-        let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, hover);
-        assert!(find_text(&shapes, "+ Session").is_some());
+        // An older session appears above it.
+        tree.projects[0].sessions.insert(
+            0,
+            SessionRef {
+                machine: 0,
+                info: session(0, Some("Acme"), Some("Earlier")),
+            },
+        );
         frames_with(&ctx, &tree, &machines, &mut state, typing("oices"));
         assert_eq!(state.label_edit.as_ref().unwrap().text, "Invoices");
     }
@@ -4135,8 +3834,7 @@ mod tests {
             &mut state,
             right_click_at(row.center()),
         );
-        assert!(find_text(&shapes, "Rename task…").is_none());
-        assert!(find_text(&shapes, "Move to task…").is_none());
+        assert!(find_text(&shapes, "Rename session…").is_none());
     }
 
     #[test]
@@ -4153,27 +3851,16 @@ mod tests {
         // With the forms open, folded projects, and a form whose project left the tree.
         state.shell_forms[1].open = true;
         state.collapsed.insert("old-client".into());
-        state.open_task_form(FormId::NewTask("acme".into()), "Acme", "", 0);
-        state.task_form.error =
+        state.open_session_form("acme", "Acme", 0);
+        state.session_form.error =
             Some("direnv isn't installed on Remote PC (project Acme uses it)".into());
         assert!(frame(&ctx, &tree, &machines, &mut state).is_empty());
-        state.open_task_form(
-            FormId::NewSession("acme".into(), "Login bug".into()),
-            "Acme",
-            "Login bug",
-            0,
-        );
-        state.started(
-            FormId::NewSession("acme".into(), "Login bug".into()),
-            0,
-            1,
-            None,
-        );
+        state.started("acme".into(), 0, 1, None);
         assert!(frame(&ctx, &tree, &machines, &mut state).is_empty());
-        // Folded, the "+ Session" form moves under the project's header.
+        // Folded, the form stays under the project's header.
         state.collapsed.insert("acme".into());
         assert!(frame(&ctx, &tree, &machines, &mut state).is_empty());
-        state.open_task_form(FormId::NewTask("gone".into()), "Gone", "", 0);
+        state.open_session_form("gone", "Gone", 0);
         assert!(frame(&ctx, &tree, &machines, &mut state).is_empty());
         assert!(frame(&ctx, &Tree::default(), &[], &mut SidebarState::default()).is_empty());
     }
@@ -4188,6 +3875,15 @@ mod tests {
                 "Remote PC"
             ),
             "Acme › Login bug › fix · Remote PC"
+        );
+        assert_eq!(
+            rail_tooltip(
+                &egui::Context::default(),
+                Some(("Acme", "")),
+                "fix",
+                "Remote PC"
+            ),
+            "Acme › fix · Remote PC"
         );
         assert_eq!(
             rail_tooltip(&egui::Context::default(), None, "fix", "Remote PC"),
@@ -4342,6 +4038,44 @@ mod tests {
         assert!(!state.computers_collapsed);
         assert!(find_text(&shapes, "Office").is_some());
         assert!(find_text(&shapes, "Laptop").is_some());
+    }
+
+    #[test]
+    fn an_open_form_or_typed_text_is_a_draft() {
+        assert!(!SidebarState::default().has_draft());
+        let mut task = SidebarState::default();
+        task.open_session_form("acme", "Acme", 0);
+        assert!(task.has_draft());
+        task.close_session_form();
+        assert!(!task.has_draft());
+        // A closed "+ Shell" form keeps its texts across a restart; an open one would close.
+        for open in [false, true] {
+            let state = SidebarState {
+                shell_forms: vec![ShellForm {
+                    open,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(state.has_draft(), open);
+        }
+        for (join_address, draft) in [(" ", false), ("10.0.0.5", true)] {
+            let state = SidebarState {
+                join_address: join_address.into(),
+                ..Default::default()
+            };
+            assert_eq!(state.has_draft(), draft);
+        }
+        let rename = SidebarState {
+            rename: Some(RenameForm::new(0, Uuid::nil(), "Laptop")),
+            ..Default::default()
+        };
+        assert!(rename.has_draft());
+        let reset = SidebarState {
+            confirm_reset: true,
+            ..Default::default()
+        };
+        assert!(reset.has_draft());
     }
 
     #[test]
@@ -4706,12 +4440,11 @@ mod tests {
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
         assert!(find_text(&shapes, "Set up…").is_none());
         assert!(find_text(&shapes, "◐").is_some(), "the root's mark");
-        // Two Login bug sessions and one plain shell use the session title. The other
-        // project session uses its task name, and the root appears only on its own row.
-        assert!(find_text(&shapes, "old-client · Untitled · Remote PC").is_some());
+        // The plain shell uses its title; the root appears only on its own row.
+        assert!(find_text(&shapes, "old-client · claude · Remote PC").is_some());
         assert_eq!(
             shapes_text_count(&shapes, "claude · Remote PC"),
-            3,
+            1,
             "no plain row for the root"
         );
         let row = find_text(&shapes, "◆ Root controller · claude · Remote PC").unwrap();
@@ -4722,8 +4455,8 @@ mod tests {
         );
     }
 
-    /// Acme's tree with a `Controller` task whose session started after the other task's.
-    fn tree_with_controller_task() -> (Tree, Vec<MachineView>) {
+    /// Acme's tree with a controller whose session started after the others.
+    fn tree_with_controller() -> (Tree, Vec<MachineView>) {
         let (mut tree, mut machines) = sample();
         machines[0].controllers_feature = true;
         let mut s = session(50, Some("Acme"), Some("Controller"));
@@ -4732,12 +4465,9 @@ mod tests {
             ..claude_info(vilicus_client::ClaudeState::Idle)
         });
         let id = s.id;
-        tree.projects[0].tasks.push(TaskNode {
-            name: "Controller".into(),
-            sessions: vec![SessionRef {
-                machine: 0,
-                info: s,
-            }],
+        tree.projects[0].sessions.push(SessionRef {
+            machine: 0,
+            info: s,
         });
         machines[0].controllers = vec![controller_info(Some("Acme"), true, Some(id))];
         (tree, machines)
@@ -4746,11 +4476,11 @@ mod tests {
     #[test]
     fn project_controller_shares_its_row_with_the_current_session() {
         let ctx = egui::Context::default();
-        let (mut tree, machines) = tree_with_controller_task();
-        let sessions = &mut tree.projects[0].tasks.last_mut().unwrap().sessions;
-        sessions[0].info.title = "Current".into();
-        let current_id = sessions[0].info.id;
-        let mut previous = sessions[0].clone();
+        let (mut tree, machines) = tree_with_controller();
+        let sessions = &mut tree.projects[0].sessions;
+        sessions[2].info.title = "Current".into();
+        let current_id = sessions[2].info.id;
+        let mut previous = sessions[2].clone();
         previous.info.id = Uuid::from_u128(99);
         previous.info.title = "Earlier".into();
         sessions.insert(0, previous);
@@ -4759,8 +4489,8 @@ mod tests {
         let controller = find_text(&shapes, "Controller · Current · Remote PC")
             .expect("combined controller and session");
         assert!(find_text(&shapes, "Current · Remote PC").is_none());
-        assert!(find_text(&shapes, "Earlier · Remote PC").is_some());
-        let other = find_text(&shapes, "Login bug").expect("the other task");
+        assert!(find_text(&shapes, "Controller · Earlier · Remote PC").is_some());
+        let other = find_text(&shapes, "Login bug · claude · Remote PC").expect("the others");
         assert!(controller.top() < other.top(), "Controller is first");
         let (actions, _) = frames_with(
             &ctx,
@@ -4773,26 +4503,22 @@ mod tests {
     }
 
     #[test]
-    fn a_project_with_one_task_is_one_line() {
+    fn a_project_with_one_session_is_one_line() {
         let ctx = egui::Context::default();
         let (tree, machines) = sample();
         let mut state = state_for(&machines);
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
-        let row = find_text(&shapes, "old-client · Untitled · Remote PC")
-            .expect("project, task and session on one line");
+        let row = find_text(&shapes, "old-client · claude · Remote PC")
+            .expect("project and session on one line");
         assert!(
             find_text(&shapes, "old-client").is_none(),
             "no header of its own"
         );
         assert!(
-            find_text(&shapes, "Untitled · Remote PC").is_none(),
-            "no task row"
-        );
-        assert!(
             find_text(&shapes, "Acme").is_some(),
             "two sessions keep the header"
         );
-        let id = tree.unknown[0].tasks[0].sessions[0].info.id;
+        let id = tree.unknown[0].sessions[0].info.id;
         let (actions, _) = frames_with(&ctx, &tree, &machines, &mut state, click_at(row.center()));
         assert!(matches!(actions.as_slice(), [SidebarAction::Select(0, s)] if *s == id));
         assert!(state.collapsed.is_empty(), "a click selects, never folds");
@@ -4801,9 +4527,9 @@ mod tests {
     #[test]
     fn a_project_with_only_its_controller_is_one_line() {
         let ctx = egui::Context::default();
-        let (mut tree, machines) = tree_with_controller_task();
-        tree.projects[0].tasks.remove(0);
-        let id = tree.projects[0].tasks[0].sessions[0].info.id;
+        let (mut tree, machines) = tree_with_controller();
+        tree.projects[0].sessions.drain(..2);
+        let id = tree.projects[0].sessions[0].info.id;
         let mut state = state_for(&machines);
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
         let row = find_text(&shapes, "Acme · Controller · Remote PC")
@@ -4811,8 +4537,8 @@ mod tests {
         assert!(find_text(&shapes, "Acme").is_none(), "no header of its own");
         let (actions, _) = frames_with(&ctx, &tree, &machines, &mut state, click_at(row.center()));
         assert!(matches!(actions.as_slice(), [SidebarAction::Select(0, s)] if *s == id));
-        // A second task brings the header and the rows back.
-        let (tree, machines) = tree_with_controller_task();
+        // Another session brings the header and the rows back.
+        let (tree, machines) = tree_with_controller();
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
         assert!(find_text(&shapes, "Acme").is_some());
         assert!(find_text(&shapes, "Acme · Controller · Remote PC").is_none());
@@ -4821,7 +4547,7 @@ mod tests {
     #[test]
     fn no_summary_today_shows() {
         let ctx = egui::Context::default();
-        let (tree, mut machines) = tree_with_controller_task();
+        let (tree, mut machines) = tree_with_controller();
         let mut state = state_for(&machines);
         let (_, shapes) = frames_with(&ctx, &tree, &machines, &mut state, vec![vec![], vec![]]);
         assert!(find_text(&shapes, "no summary today").is_none());
@@ -4871,7 +4597,7 @@ mod tests {
 
     #[test]
     fn turn_off_of_a_controller_whose_machine_is_away_goes_through_a_connected_one() {
-        // The reported case: Acme has no tasks, and its controller's machine is offline.
+        // The reported case: Acme has no sessions, and its controller's machine is offline.
         let ctx = egui::Context::default();
         let mut machines = vec![
             machine("Remote PC", false, true),

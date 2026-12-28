@@ -12,20 +12,20 @@ skips the welcome. You can set up the root controller later from the sidebar.
 ## Codex quick start
 
 1. Install Codex CLI and sign in on the Windows machine that will run the session. Vilicus checks the project's PATH first, then the standard per-user install at `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`. The Windows hook integration was checked with CLI 0.172.0. [Codex CLI setup](https://developers.openai.com/codex/cli/)
-2. Open a Vilicus project, choose its **+** (new task), select the machine, then **Codex**. For your first launch, enter a task name and leave **First prompt** empty. Choose **Start**. Use **+ Session** to add another Codex terminal to an existing task.
+2. Open a Vilicus project, choose its **+** (new session), select the machine, then **Codex**. For your first launch, leave **First prompt** empty. Choose **Start**.
 3. In that terminal, open `/hooks`, review the Vilicus session hooks and trust them. Codex may also ask you to trust the project folder. Vilicus supplies its hooks for this launch and uses your normal Codex configuration. [Codex hook review](https://developers.openai.com/codex/hooks)
 4. Submit a prompt. The session shows working, then idle when the turn finishes. When Codex asks for approval, the feed links to its terminal. For later launches you can fill in **First prompt**, add **Arguments** such as `--model <name>`, or let a project controller queue the next prompt.
 
-First-run onboarding enables **Skip permissions** for the Codex root controller. You can turn it off in the root controller settings. New Codex task sessions start with this option on, like Claude's: it passes `--dangerously-bypass-approvals-and-sandbox`, disabling command approvals and filesystem sandboxing. Untick it in the new-task (**+**) form to use Codex's configured approvals and sandbox. Codex still requires review of new or changed hooks.
+First-run onboarding enables **Skip permissions** for the Codex root controller. You can turn it off in the root controller settings. New Codex sessions start with this option on, like Claude's: it passes `--dangerously-bypass-approvals-and-sandbox`, disabling command approvals and filesystem sandboxing. Untick it in the new-session (**+**) form to use Codex's configured approvals and sandbox. Codex still requires review of new or changed hooks.
 
 If **Codex** is missing from the form, update the helper on the selected machine. If launch reports a missing executable, check the project's PATH on that machine. If a session stays at startup or fails to confirm a queued prompt, open its terminal, finish any sign-in or trust prompt, and check `/hooks`. After fixing hook trust, start a fresh session if the startup hook was skipped.
 
 ## Claude sessions
 
 Needs `claude` (Claude Code) on the machine's PATH and a helper with the `controllers` feature
-(a machine without it shows the old new-task form, command only).
+(a machine without it shows the form with a command only).
 
-Choose **Claude** in the project's new-task (**+**) form. A Claude task has **Skip permissions**
+Choose **Claude** in the project's new-session (**+**) form. A Claude session has **Skip permissions**
 (ticked: `--dangerously-skip-permissions`), an optional **First prompt** and **Arguments**.
 Vilicus starts `claude` with its own hooks file (`--settings`), so Claude Code reports to the
 helper when it is ready, when you or Vilicus send a prompt, when it finishes, when it needs you
@@ -84,17 +84,25 @@ A **controller** is an agent session that Vilicus starts to supervise workers. C
 A project controller's `start_session` tool defaults to skipping permission prompts for Claude and bypassing approvals and sandboxing for Codex. Pass `skip_permissions: false` to use the provider's configured permissions for that worker.
 
 - **Project controller** (the `Controller` row at the top of a project): watches that project's
-  tasks, is told when one finishes, can start tasks and sessions in the project, and tells you
-  through the feed. Set it up in the project's form (**Controller** section): **On**, the
-  **Machine** it runs on, **Instructions** for it, the **Summary time** and **Summary now**.
+  workers, is told when one finishes, can start and rename sessions in the project, and tells you
+  through the feed. Set it up on the **Controller** tab of the project's form: **Run the
+  controller**, the **Machine** it runs on, **Instructions** for it, the **Summary time** and
+  **Summary now**. **Edit…** in the controller row's menu opens that tab.
 - **Root controller** (`Root controller` under **Feed**): sees every project and works through
   the project controllers. **Set up…** chooses its machine.
 - **Daily summary:** at the project's summary time (weekdays) the controller is asked for a
   standup summary; it appears under **SUMMARIES** with **Copy**.
 - A controller is restarted when it dies and gives up after 3 restarts in 10 minutes (the
-  project's row says `gave up`). `Controller` and `Root controller` are reserved task names. A
-  project whose controller is on can't be renamed: turn the controller off first. Its
-  instructions, schedules and suggestions then go with the new name.
+  project's row says `gave up`). You can rename a controller's session; it stays the
+  controller, and the name stays when it is restarted. No other session can be called `Controller`
+  or `Root controller`.
+- A project can be renamed while its controller runs, in **Edit project** or by an agent. The
+  controller keeps its session and conversation and is told the new name. Its instructions,
+  schedules, permissions, suggestions, feed entries and today's limits go with it.
+  - The new name is refused if it belongs to a project whose controller is on.
+  - A controller started by an older Vilicus can't follow a new name: turn it off and on again
+    first. A computer with an older Vilicus refuses while its controller is on.
+  - A computer that is offline keeps the old name: rename the project there once it's back.
 
 Workers started with an assignment by a controller, scheduler, or parent worker close automatically
 after the final reply. Their turns remain available through `read_session`. A worker with queued
@@ -124,19 +132,19 @@ Tell the project controller to set up, adjust or dismiss a suggestion. The hosti
 
 ### Schedule a prompt
 
-Right-click a controller row and choose **Scheduler…**, or open its settings and select
-**Scheduler**. Click **Add schedule**, set the interval in minutes, choose the destination,
-enter a prompt, and **Save**. Turn on the controller for schedules to run. The background
+Right-click a controller row and choose **Scheduler…**, or open its settings and select the
+**Schedules** tab. It lists every schedule with when it runs and where it goes. Click **+ Add
+schedule**, enter a prompt, set the interval in minutes, choose the destination, and **Save**. Turn on the controller for schedules to run. The background
 helper keeps time while the desktop window is closed.
 
 A project schedule defaults to **New session (project settings)**. The helper sends the saved
 prompt directly to a fresh worker using the project controller's provider.
 Existing **This controller** project schedules work this way after the hosting helper updates.
-Choose an existing worker to reuse its session, or **New session each run** to specify a task
+Choose an existing worker to reuse its session, or **New session each run** to specify a session
 name and provider. Both new-session destinations show **Skip permissions**, ticked for new
 schedules: it skips Claude permission prompts and bypasses Codex approvals and sandboxing.
 Schedules saved before this option existed keep their previous behaviour until changed.
-Each start counts toward the controller's daily allowance of three per task and ten per project.
+Each start counts toward the controller's daily allowance of three per session name and ten per project.
 The root scheduler sends prompts to the root controller, which can coordinate work across projects.
 
 For example, target the same worker every 30 minutes with “Check PRs requesting my review.
@@ -145,8 +153,8 @@ Review revisions you haven’t seen and report your findings.” A separate sche
 
 The first run is due one interval after saving a new or edited schedule. A busy destination
 waits until idle. Missed intervals coalesce into one run when the helper resumes. The scheduler
-shows the next due time and the last dispatch result. Clear **Enabled** to pause one schedule,
-or use **Remove schedule**, then **Save**. To run at set times instead, choose **Cron** and enter
+shows the next due time and the last dispatch result. Turn off a schedule's switch in
+the list to pause it, or open it and use **Remove schedule**, then **Save**. To run at set times instead, choose **Cron** and enter
 an expression in the controller machine's local time, such as `0 9 * * 1-5` for 09:00 on
 weekdays; see the [controller scheduler](controller-scheduler.md) for the syntax.
 
@@ -154,14 +162,22 @@ Controller settings live on the machine each controller runs on (`%APPDATA%\vili
 the feed is `%LOCALAPPDATA%\vilicus\feed.json` and Claude's records, spool and start files are in
 `%LOCALAPPDATA%\vilicus\claude\`. Codex records live in its `codex-sessions` subdirectory.
 Vilicus automatically connects its stdio MCP server when it starts Claude or Codex project
-workers and controllers. Enter shared background in **Edit project → Project description**.
+workers and controllers. Enter shared background in **Edit project → General → Description**.
 Keep recurring assignments in the controller's instructions field.
 
 | Session | What it can do through Vilicus MCP |
 | --- | --- |
-| Root controller | Read project descriptions with `list_projects` and coordinate across projects with `tell_controller`. |
-| Project controller | Read its project with `get_project`, start and prompt workers, schedule repeats, and report to the root. |
-| Project worker | Read its project with `get_project`, start local child workers, list or read its direct children, send them follow-up prompts, message its project controller, and manage the root controller's and its own project controller's schedules (`list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule`). |
+| Root controller | Read project descriptions with `list_projects`, coordinate across projects with `tell_controller`, rename any project with `rename_project`, and any project's sessions with `rename_session`. |
+| Project controller | Read its project with `get_project`, start and prompt workers, rename the project (`rename_project`) and its sessions, schedule repeats, and report to the root. |
+| Project worker | Read its project with `get_project`, start local child workers, list or read its direct children, send them follow-up prompts, rename them, message its project controller, and manage the root controller's and its own project controller's schedules (`list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule`). |
+
+Every one of them can rename its own session with `rename_session`: ask an agent to “call this session
+Release notes”. Agents rename by session id, so sessions that share a name aren't mixed up.
+
+`rename_project` renames a project on every connected computer that has it, starting with the one
+its controller runs on. If that one refuses, nothing changes. The answer lists the computers where
+it was renamed, where it failed and which are offline. Workers don't have it, and it is refused
+while the controllers are paused.
 
 For example, ask a worker to "Read the project description, start a child to review the failing
 tests, then read its findings." Each child gets its own worker identity. Child starts use the

@@ -503,6 +503,10 @@ pub(crate) struct Record {
     pub last_reply: Option<String>,
     #[serde(default)]
     pub carry_ons: u32,
+    /// A project controller whose tools (`vilicus mcp`) follow its session's project label, so
+    /// that the project can be renamed while it runs. Builds before that left it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    follows_rename: bool,
     /// A worker launched with an assignment by a controller or another worker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     close_on_completion: bool,
@@ -570,6 +574,7 @@ impl Record {
             completed: 0,
             last_reply: None,
             carry_ons: 0,
+            follows_rename: false,
             close_on_completion: false,
             repeat: None,
             background_busy: false,
@@ -1584,6 +1589,10 @@ pub(crate) struct ControllerRecord {
     /// `Controller` or `Root`.
     pub role: ClaudeRole,
     pub project: Option<String>,
+    /// Its tools follow a rename of its project ([`Record::follows_rename`]).
+    pub follows_rename: bool,
+    /// Its session's name.
+    pub task: Option<String>,
     pub state: ClaudeState,
     pub started_at: u64,
     /// When its state last changed (for `Ended`: when it ended).
@@ -1920,6 +1929,7 @@ impl Claude {
         let now = now_ms();
         let mut record = Record::new(id, role, project, task, now);
         record.provider = provider;
+        record.follows_rename = role == ClaudeRole::Controller;
         if let Some(MessageFrom::Worker { session, .. }) = &spawn.from {
             record.parent = Some(*session);
         }
@@ -2560,12 +2570,22 @@ impl Claude {
                 id: r.id,
                 role: r.role,
                 project: r.project.clone(),
+                follows_rename: r.follows_rename,
+                task: r.task.clone(),
                 state: r.state,
                 started_at: r.started_at,
                 changed_at: r.changed_at,
                 process: r.process,
             })
             .collect()
+    }
+
+    /// Makes controller `id` one that a Vilicus from before `follows_rename` started.
+    #[cfg(all(test, windows))]
+    pub fn test_older(&self, id: Uuid) {
+        if let Some(r) = lock(&self.state).records.get_mut(&id) {
+            r.follows_rename = false;
+        }
     }
 
     /// Session `id`'s role, if it is a Claude session.

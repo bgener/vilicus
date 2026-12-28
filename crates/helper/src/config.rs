@@ -240,16 +240,7 @@ pub fn set_options(path: &Path, new: &Options, existing: Existing) -> io::Result
     for (span, quoted) in replace {
         updated.replace_range(span, &quoted);
     }
-    if !added.is_empty() {
-        if has_tables(&text) {
-            updated.insert_str(0, &added);
-        } else {
-            if !updated.is_empty() && !updated.ends_with('\n') {
-                updated.push('\n');
-            }
-            updated.push_str(&added);
-        }
-    }
+    add_lines(&mut updated, &added);
     // What was meant must be what is read back, the token included.
     let expected = Options {
         listen: written.listen.clone().or(current.listen),
@@ -266,6 +257,75 @@ pub fn set_options(path: &Path, new: &Options, existing: Existing) -> io::Result
     Ok(written)
 }
 
+/// Adds whole lines of top-level keys to the file's `text`: at the end, or at the top when it has
+/// tables.
+fn add_lines(text: &mut String, added: &str) {
+    if added.is_empty() {
+        return;
+    }
+    if has_tables(text) {
+        text.insert_str(0, added);
+        return;
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(added);
+}
+
+/// The key of the "Update automatically" switch.
+const AUTO_UPDATE: &str = "auto_update";
+
+/// Whether this computer updates itself (`auto_update` in `path`): yes when the key or the file
+/// is missing. An unreadable file or value is an error, and the caller must not update then:
+/// the switch may be off.
+pub fn auto_update(path: &Path) -> io::Result<bool> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| invalid(path, syntax_error(&text, &e)))?;
+    match table.get(AUTO_UPDATE) {
+        None => Ok(true),
+        Some(Value::Boolean(on)) => Ok(*on),
+        Some(_) => Err(invalid(
+            path,
+            format!("is not valid: {AUTO_UPDATE} must be true or false"),
+        )),
+    }
+}
+
+/// Turns "Update automatically" on or off in `path`. Creates the file (with a new token) if
+/// needed and keeps everything else in it, like [`set_options`]. An invalid value is replaced.
+pub fn set_auto_update(path: &Path, on: bool) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Span {
+        auto_update: Option<Spanned<Value>>,
+    }
+    load_or_create_token(path)?;
+    let text = fs::read_to_string(path)?;
+    let before = contents(path, &text)?;
+    let span: Span = toml::from_str(&text).map_err(|e| invalid(path, syntax_error(&text, &e)))?;
+    let mut updated = text.clone();
+    match span.auto_update {
+        Some(value) => updated.replace_range(value.span(), &on.to_string()),
+        None => add_lines(&mut updated, &format!("{AUTO_UPDATE} = {on}\n")),
+    }
+    // What was meant must be what is read back, and nothing else may change.
+    let after = contents(path, &updated)?;
+    let table: toml::Table =
+        toml::from_str(&updated).map_err(|e| invalid(path, syntax_error(&updated, &e)))?;
+    if after != before || table.get(AUTO_UPDATE) != Some(&Value::Boolean(on)) {
+        return Err(io::Error::other(format!(
+            "couldn't update {}: the edited file reads differently",
+            path.display()
+        )));
+    }
+    write_atomic(path, &updated)
+}
+
 /// Where the values of `listen` and `shell` are in the file's text.
 #[derive(Deserialize)]
 struct Spans {
@@ -274,6 +334,7 @@ struct Spans {
 }
 
 /// What the file holds: the token (may be missing) and the options.
+#[derive(PartialEq)]
 struct Contents {
     token: Option<String>,
     options: Options,
@@ -411,6 +472,61 @@ mod tests {
             set_project_names_hidden(&file, hidden).unwrap();
             assert_eq!(project_names_hidden(&file), hidden);
         }
+    }
+
+    #[test]
+    fn updates_are_automatic_unless_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sub/helper.toml");
+        assert!(auto_update(&p).unwrap(), "no file");
+        assert!(!p.exists(), "it created the file");
+        let (token, _) = load_or_create_token(&p).unwrap();
+        assert!(auto_update(&p).unwrap(), "no key");
+        for on in [false, false, true, false] {
+            set_auto_update(&p, on).unwrap();
+            assert_eq!(auto_update(&p).unwrap(), on);
+            assert_eq!(read_token(&p).unwrap().as_deref(), Some(token.as_str()));
+        }
+        assert_eq!(
+            fs::read_to_string(&p)
+                .unwrap()
+                .matches("auto_update")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_update_switch_keeps_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("helper.toml");
+        let text = "# mine\ntoken = \"abc\"\nlisten = \"0.0.0.0:7777\" # lan\n\n[other]\nkey = 1\n";
+        fs::write(&p, text).unwrap();
+        set_auto_update(&p, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            format!("auto_update = false\n{text}"),
+            "a key below [other] would belong to it"
+        );
+        set_auto_update(&p, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            format!("auto_update = true\n{text}")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_update_switch_is_an_error_but_not_for_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("helper.toml");
+        fs::write(&p, "nonsense").unwrap();
+        assert!(auto_update(&p).is_err());
+        fs::write(&p, "token = \"abc\"\nauto_update = \"no\"\n").unwrap();
+        assert!(auto_update(&p).is_err());
+        // A typo there must not stop the background part, and the switch repairs it.
+        assert_eq!(read_token(&p).unwrap().as_deref(), Some("abc"));
+        set_auto_update(&p, false).unwrap();
+        assert!(!auto_update(&p).unwrap());
     }
 
     #[test]

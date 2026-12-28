@@ -1,14 +1,15 @@
 # Controller scheduler
 
-Right-click a controller row and choose **Scheduler…**, or open its settings and select
-**Scheduler**. Click **Add schedule**, set the interval in minutes, choose the destination,
-enter a prompt, and **Save**. Turn on the controller for schedules to run. The background
-helper keeps time while the desktop window is closed.
+Right-click a controller row and choose **Scheduler…**, or open its settings and select the
+**Schedules** tab. It lists every schedule with when it runs, where it goes and a switch; click
+one to edit it. Click **+ Add schedule**, enter a prompt, set the interval in minutes, choose the
+destination, and **Save**. Turn on the controller for schedules to run. The background helper
+keeps time while the desktop window is closed.
 
 A project schedule defaults to **New session (project settings)**. The helper sends the saved
 prompt directly to a fresh worker using the project controller's provider.
 Existing **This controller** project schedules work this way after the hosting helper updates.
-Choose an existing worker to reuse its session, or **New session each run** to specify a task
+Choose an existing worker to reuse its session, or **New session each run** to specify a session
 name and provider.
 
 When a schedule starts a new Codex worker, Vilicus skips the startup update check so
@@ -20,7 +21,7 @@ Claude with `--dangerously-skip-permissions`; for Codex it bypasses approvals an
 Untick it to use the provider's configured permissions. A schedule saved before this option
 existed keeps its previous behaviour until you change it: **New session each run** skips
 permissions, and the project default follows the controller's own permission setting.
-Each start counts toward the controller's daily allowance of three per task and ten per project.
+Each start counts toward the controller's daily allowance of three per session name and ten per project.
 Fresh workers close after completing their queued work. A worker selected as a schedule's
 destination stays open for the next run. Completed turns are available through `read_session`.
 The root scheduler sends prompts to the root controller, which can coordinate work across projects.
@@ -31,8 +32,8 @@ Review revisions you haven’t seen and report your findings.” A separate sche
 
 The first run is due one interval after saving a new or edited schedule. A busy destination
 waits until idle. Missed intervals coalesce into one run when the helper resumes. The scheduler
-shows the next due time and the last dispatch result. Clear **Enabled** to pause one schedule,
-or use **Remove schedule**, then **Save**.
+shows the next due time and the last dispatch result. Turn off a schedule's switch in
+the list to pause it, or open it and use **Remove schedule**, then **Save**.
 
 To run at set times instead of an interval, choose **Cron** next to **Every** and enter a cron
 expression: minute, hour, day of month, month and day of week, in the local time of the machine
@@ -48,8 +49,8 @@ When the clocks change, a schedule that names its hours goes by the local time: 
 spring runs once, right after the change, and one that comes twice in autumn runs the first time
 only. A schedule for every hour, such as `*/15 * * * *`, keeps its pace through both changes.
 
-Select a saved schedule and click **Run now** to request a single pass, even with **Enabled**
-cleared. The controller must be on and controllers must be resumed. A busy destination holds
+Open a saved schedule and click **Run now** to request a single pass, even with **Enabled**
+off. The controller must be on and controllers must be resumed. A busy destination holds
 the request until it is ready. Repeated requests while pending coalesce. An early manual run
 keeps the existing periodic deadline. If the schedule is already due, one pass covers both.
 

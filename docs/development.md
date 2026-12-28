@@ -105,14 +105,14 @@ machines, and the window, which was not launched during the work. Run them once 
 reaches your machines. Use a project with a trusted folder for the first two (step 3 needs a
 folder Claude does not trust yet), and a second machine of your network for step 12.
 
-1. **Claude task, trusted folder.** A project's **+** (new task) with **Claude** in a trusted folder: the tree
+1. **Claude session, trusted folder.** A project's **+** (new session) with **Claude** in a trusted folder: the tree
    dot goes from grey to green. The form shows **Skip permissions** (ticked), **First prompt** and
    **Arguments**; on a machine without `controllers` it shows the command only. Type a prompt by
    hand and check that the dot goes violet while working and green when done.
 2. **Queued messages.** Queue two messages for a session that is working: the header keeps its
    height and shows `<n> queued ▾`; the popup lists each message with **Drop**. They are typed
    in one at a time once the session is idle.
-3. **Untrusted folder.** Start a task in a folder Claude does not trust yet. After 60 seconds
+3. **Untrusted folder.** Start a Claude session in a folder Claude does not trust yet. After 60 seconds
    there is a needs-you in the feed, the window title says `Vilicus — 1 waiting for you`, the
    taskbar icon and the tray icon show a red `1` (white digit, `+` above 9) and the tray tooltip
    says `1 waiting for you`. One tray notification appears (clicking it opens the window on the
@@ -124,10 +124,10 @@ folder Claude does not trust yet), and a second machine of your network for step
    EARLIER, chips, a reply field with **Send** and **Dismiss**, **Copy** on summaries and `↗`
    links (http and https only).
 5. **Controller settings.** The project's `Controller` row is first, with the notes `no summary
-   today` or `gave up` when they apply. Its form's **Controller** section has **On**, **Machine**
+   today` or `gave up` when they apply. Its form's **Controller** tab has **Run the controller**, **Machine**
    (a machine that is offline now shows `(offline)`), **Instructions**, **Summary time** and
    **Summary now**. **Root controller** under **Feed** shows **Set up…** until it is set up, then
-   its state mark; its menu has **Edit…** and **Turn off**; its dialog can't be saved without a
+   its state mark; its menu has **Edit…**, **Rename session…** and **Turn off**; its dialog can't be saved without a
    usable machine.
 6. **A project controller works.** Turn the controller **On**: it starts. Ask it (its
    instructions, or by typing into it) to send a two-line message to a worker: it arrives in the

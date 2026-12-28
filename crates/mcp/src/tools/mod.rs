@@ -94,6 +94,29 @@ fn string(description: &str) -> Value {
     json!({"type": "string", "description": description})
 }
 
+/// The argument that names a session, and its name in earlier builds, still taken.
+fn session_name_fields(fields: &mut Value, description: &str) {
+    fields["name"] = string(description);
+    fields["task"] =
+        json!({"type": "string", "deprecated": true, "description": "Old name of `name`"});
+}
+
+/// `rename_project` for `which` project, with its other arguments.
+fn rename_project_tool(which: &str, mut fields: Value, required: &[&str]) -> Value {
+    fields["name"] = string("The new name, at most 40 characters");
+    tool(
+        "rename_project",
+        &format!(
+            "Rename {which} on every connected machine, also while its controller runs. Sessions, \
+             instructions, schedules, permissions and limits go with it, and the controller \
+             keeps its conversation. A name another project has is refused. Returns the machines \
+             where it was renamed, failed, or which are offline."
+        ),
+        fields,
+        required,
+    )
+}
+
 fn session_id(description: &str) -> Value {
     string(&format!("{description}: its id, as list_sessions gives it"))
 }
@@ -144,12 +167,145 @@ fn links_schema() -> Value {
 
 // ----- Calls ------------------------------------------------------------------------------
 
+/// Whether the controller of project `k` (a key) is on, and on which machine, as the claims of the
+/// connected machines have it: the one that wins (see `ControllerClaim`).
+fn claimed(client: &Client, all: &[Machine], k: &str) -> Option<Uuid> {
+    let connected = (0..all.len()).filter(|&m| all[m].connected);
+    connected
+        .flat_map(|m| client.lock(m).claims.clone())
+        .filter(|c| c.project.as_deref() == Some(k))
+        .max_by_key(|c| (c.rev, c.machine, c.on))
+        .filter(|c| c.on)
+        .map(|c| c.machine)
+}
+
+/// Renames project `p` on every connected machine that has it. The controller's machine goes
+/// first, and alone: it is the one that may refuse, and then nothing has changed anywhere.
+async fn rename_project(server: &Server, p: &str, args: &Value) -> Result<ToolResult, String> {
+    let client = server.view().await;
+    unless_paused(&client)?;
+    let name = required_text(args, "name")?.trim().to_owned();
+    let all = machines(&client);
+    let (from, to) = (key(p), key(&name));
+    let find = |m: usize, k: &str| all[m].projects.iter().find(|q| key(&q.name) == k);
+    let mut on: Vec<usize> = (0..all.len())
+        .filter(|&m| all[m].connected && find(m, &from).is_some())
+        .collect();
+    if on.is_empty() {
+        return Err(format!(
+            "No connected machine has a project named {}",
+            p.trim()
+        ));
+    }
+    if on
+        .iter()
+        .all(|&m| find(m, &from).is_some_and(|q| q.name == name))
+    {
+        return Err(format!("The project is called {name} already"));
+    }
+    if from != to {
+        if let Some(m) = (0..all.len()).find(|&m| find(m, &to).is_some()) {
+            return Err(format!(
+                "A project named {name} already exists on {}",
+                all[m].name
+            ));
+        }
+        if claimed(&client, &all, &to).is_some() {
+            return Err(format!(
+                "A controller of a project named {name} is on; choose another name"
+            ));
+        }
+    }
+    // Machines whose helper tells no claims still list their controllers.
+    let listed = || controller_on(&all, &from);
+    let first = match claimed(&client, &all, &from) {
+        Some(id) => Some(
+            (0..all.len())
+                .find(|&m| all[m].connected && all[m].id == id)
+                .ok_or_else(|| {
+                    let away = all.iter().find(|machine| machine.id == id);
+                    format!(
+                        "The controller of {} runs on {}, which is offline: rename the project \
+                         when it is back",
+                        p.trim(),
+                        away.map_or("another computer", |machine| &machine.name)
+                    )
+                })?,
+        ),
+        None => listed(),
+    };
+    if let Some(at) = first.and_then(|first| on.iter().position(|&m| m == first)) {
+        on[..=at].rotate_right(1);
+    }
+    let rename = |m: usize| {
+        let (client, name) = (&client, &name);
+        let project = find(m, &from).cloned();
+        async move {
+            let project = project.ok_or("the project is gone")?;
+            let previous = project.name.clone();
+            let project = ProjectInfo {
+                name: name.clone(),
+                ..project
+            };
+            let request = client.set_project(m, project, Some(previous), false);
+            done(server.outcome(client, m, request).await?)
+        }
+    };
+    let first = on[0];
+    if let Err(why) = rename(first).await {
+        return Err(if why == crate::late(&all[first].name) {
+            format!("{why}; check whether the project has its new name there before you try again")
+        } else {
+            format!("Nothing was renamed. {}: {why}", all[first].name)
+        });
+    }
+    let rest = futures_util::future::join_all(on[1..].iter().map(|&m| rename(m))).await;
+    let mut renamed = vec![all[first].name.as_str()];
+    let mut failed = Vec::new();
+    for (&m, done) in on[1..].iter().zip(rest) {
+        match done {
+            Ok(()) => renamed.push(&all[m].name),
+            Err(why) => failed.push(json!({"machine": all[m].name, "error": why})),
+        }
+    }
+    let offline: Vec<&str> = (all.iter())
+        .filter(|machine| !machine.connected)
+        .map(|machine| machine.name.as_str())
+        .collect();
+    let mut answer = json!({
+        "name": name, "renamed_on": renamed, "failed_on": failed, "offline": offline,
+    });
+    if !failed.is_empty() || !offline.is_empty() {
+        answer["note"] = json!(format!(
+            "A machine that failed or is offline keeps the project under its old name, {}, if it \
+             has it: rename it there in Vilicus's window",
+            p.trim()
+        ));
+    }
+    Ok(ToolResult::json(&answer))
+}
+
+/// The connected machine that lists the controller of project `k` (a key) as on.
+fn controller_on(all: &[Machine], k: &str) -> Option<usize> {
+    all.iter().position(|machine| {
+        machine.connected
+            && (machine.controller_list.iter()).any(|c| {
+                c.settings.on && c.settings.project.as_deref().is_some_and(|p| key(p) == k)
+            })
+    })
+}
+
 /// Check the live session on the local helper before dispatching a managed call.
 pub(crate) async fn call(server: &Server, name: &str, args: &Value) -> ToolResult {
     if server.own_session.is_none() && server.sync().lock(0).config.token.is_empty() {
         return ToolResult::err("Launch a managed Vilicus session to use its tools");
     }
-    let mut worker_project = None;
+    // A controller's or a worker's project, as its running session is labelled: that follows a
+    // rename.
+    let mut own_project = match &server.role {
+        Role::Project(p) => Some(p.clone()),
+        Role::Worker | Role::Root => None,
+    };
     if let Some(id) = server.own_session {
         let client = server.view().await;
         let local = client.lock(0);
@@ -159,10 +315,13 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value) -> ToolResul
                 use vilicus_client::ClaudeRole;
                 match &server.role {
                     Role::Root => project::is_running(s, ClaudeRole::Root),
-                    Role::Project(p) => project_controller(s, p),
+                    Role::Project(_) => {
+                        own_project = controlled_project(s).map(str::to_owned);
+                        own_project.is_some()
+                    }
                     Role::Worker => {
-                        worker_project.clone_from(&s.project);
-                        worker_project.is_some() && project::is_running(s, ClaudeRole::Worker)
+                        own_project.clone_from(&s.project);
+                        own_project.is_some() && project::is_running(s, ClaudeRole::Worker)
                     }
                 }
             });
@@ -173,16 +332,19 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value) -> ToolResul
         }
     }
     if scheduler::NAMES.contains(&name) {
-        return scheduler::call(server, worker_project.as_deref(), name, args)
+        return scheduler::call(server, own_project.as_deref(), name, args)
             .await
             .unwrap_or_else(ToolResult::err);
     }
     let done = match &server.role {
-        Role::Worker => match worker_project {
+        Role::Worker => match own_project {
             Some(p) => worker::call(server, &p, name, args).await,
             None => Err("A running project worker is required".into()),
         },
-        Role::Project(p) => project::call(server, p, name, args).await,
+        Role::Project(_) => match own_project {
+            Some(p) => project::call(server, &p, name, args).await,
+            None => Err("A running project controller is required".into()),
+        },
         Role::Root => root::call(server, name, args).await,
     };
     done.unwrap_or_else(ToolResult::err)
@@ -292,9 +454,11 @@ fn find_ours(machines: &[Machine], id: Uuid, p: &str) -> Result<(usize, SessionI
     }
 }
 
-pub(crate) fn project_controller(s: &SessionInfo, p: &str) -> bool {
-    project::is_running(s, vilicus_client::ClaudeRole::Controller)
-        && in_project(s.project.as_deref(), p)
+/// The project whose controller runs in `s`, by its current name. The label is this computer's
+/// background part's, which alone starts controllers and renames their projects.
+pub(crate) fn controlled_project(s: &SessionInfo) -> Option<&str> {
+    let controller = project::is_running(s, vilicus_client::ClaudeRole::Controller);
+    s.project.as_deref().filter(|_| controller)
 }
 
 fn in_project(project: Option<&str>, p: &str) -> bool {
@@ -408,6 +572,35 @@ fn text_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
 }
 
 /// String argument `name`, which must be given and not blank.
+/// The session name in `args`: `name`, or `task` as earlier builds called it; `None` when it is
+/// absent or blank.
+fn session_name_arg(args: &Value) -> Result<Option<String>, String> {
+    let given = |field| Ok::<_, String>(text_arg(args, field)?.map(|t| t.trim().to_owned()));
+    let name = match (given("name")?, given("task")?) {
+        (Some(name), Some(task)) if name != task => {
+            return Err("Give name only: task is its old name".into());
+        }
+        (name, task) => name.or(task),
+    };
+    Ok(name.filter(|name| !name.is_empty()))
+}
+
+/// `rename_session`, saying which sessions the caller may rename.
+fn rename_session_tool(which: &str) -> Value {
+    tool(
+        "rename_session",
+        &format!(
+            "Rename a session by its id. {which} Only that session changes, also when others \
+             have the same name. An empty name goes back to its program's title."
+        ),
+        json!({
+            "id": session_id("The session; default: your own"),
+            "name": string("The new name, at most 40 characters"),
+        }),
+        &["name"],
+    )
+}
+
 fn required_text(args: &Value, name: &str) -> Result<String, String> {
     (text_arg(args, name)?)
         .filter(|s| !s.trim().is_empty())

@@ -1,7 +1,7 @@
 # Projects and direnv
 
 A project is a named folder on one machine. Sessions started in a project open in that
-folder and carry the project's name and a task label. Each machine keeps its own projects in
+folder and carry the project's name and, if you give them one, a name of their own. Each machine keeps its own projects in
 `%APPDATA%\vilicus\projects.toml`; the app edits that file through the helper (**+ Project**),
 so don't edit it by hand (a file the helper can't read is left alone and projects can't be
 saved until you fix it).
@@ -53,7 +53,7 @@ again after changing them.
 
 ## Using projects in the app
 
-The sidebar shows every machine's sessions as one tree: project → task → session. Each project
+The sidebar shows every machine's sessions as one tree: project → session. Each project
 has a colour and, per machine, a folder.
 
 - **+ Project** (below the tree) sets one up: a name, a colour from the palette of 8 swatches,
@@ -64,23 +64,29 @@ has a colour and, per machine, a folder.
   yet, Save says so under that field (`… doesn't exist on Laptop: it will be created`) and turns
   into **Create folder and save**, which creates it there, with any missing parent folders.
   Change the field and the offer goes away. A machine with an older Vilicus answers `Folder
-  not found` instead. A project's **⋯** menu has Edit (the same form) and Remove (its sessions
-  keep running).
-- **+** on a project's header starts a session for a new task: name it (or leave the name empty
-  and the task is called `.`), choose the machine and the command (default `claude`). **+ Session** on a task row starts another session for that task,
-  by default on the machine of the task's latest session. Both offer only the machines that
-  have a folder for the project and are online with a helper that supports projects; the form
-  shows a choice when there is more than one. Right-click a project session for **Rename
-  task…** and **Move to task…**.
+  not found` instead. A project's **⋯** menu has Edit and Remove (its sessions
+  keep running). Edit is the same form with three tabs: **General**, **Controller** and
+  **Schedules** (see [agents](agents.md)). One **Save** covers all of them. If something is
+  wrong, nothing is saved: the tab with the first problem opens, and every tab and field that
+  has one is marked until it is fixed.
+- **+** on a project's header starts a session: name it if you like, choose the machine and the
+  command (default `claude`). It offers only the machines that have a folder for the project and
+  are online with a helper that supports projects; the form shows a choice when there is more
+  than one.
+- Right-click a project session, or a controller, for **Rename session…**. Only that session
+  changes, also when others have the same name. Leave the field empty to show the title its
+  program sets instead, as for a session you never named. The session keeps running, and every
+  computer shows the new name. A controller keeps its `controller` mark whatever its name.
 - **Close** in the session header, or a middle-click on its sidebar row, asks for confirmation.
   If the PC is offline, confirming removes the session from this window immediately. The window
   remembers the request across restarts and stops the session when it reconnects to that PC.
-- A task with one session fits on one row with its status dot, task name and machine.
-  Hover for the session title and **+ Session**. A task with several sessions lists each
-  under the task name.
-- A project with only one task (one session) or only its controller fits on its header line:
+- A session's row shows its status dot, its name (or title) and its machine; hover for the title.
+  When two sessions of a project have the same name, their rows show the title as well.
+- A project with only one session, or only its controller, fits on its header line:
   `Acme · Login bug · Laptop` with the status at the right end. A click selects the session;
   there is nothing to fold.
+- Earlier versions grouped sessions under tasks. Those sessions keep their task's name as their
+  own, each until you rename it.
 - **+ Shell** on a machine starts a plain session: no project, no direnv. Plain sessions are
   listed under **Other sessions**.
 - Each project's colour shows on its sidebar row, on the folded rail and as a stripe on the
@@ -91,7 +97,7 @@ has a colour and, per machine, a folder.
   visible and may contain sensitive text. This computer remembers the setting. Click the
   crossed-out eye to show the names again.
 - **«** folds the sidebar to a thin rail. Each session keeps its status dot, grouped by project
-  colour. Click a dot to select it or hover for its state, project, task, title and machine. **»** unfolds it. A ⚠ at the
+  colour. Click a dot to select it or hover for its state, project, name, title and machine. **»** unfolds it. A ⚠ at the
   bottom means a machine is offline or its desktop is locked; hover for details. Folding
   changes the console's size, and Vilicus then resizes the session to fit.
 - **Load direnv** needs direnv set up on each machine (see [Projects and
@@ -142,7 +148,7 @@ See [Restoring work after a restart](workspace-restore.md) for session recovery.
   started in. If there is no such file, the note says so and the clipboard keeps what it had. A
   `:line` ending isn't copied. For a session on another computer it is the path on that computer.
 - From a connected network member, the desktop saves the copy in
-  `Downloads/Vilicus/<project>/<task>/`. Existing copies get a numbered sibling. Transfers
+  `Downloads/Vilicus/<project>/<session name>/`. Existing copies get a numbered sibling. Transfers
   lasting over 400 ms show progress and **Cancel** at the bottom right, including after switching
   sessions. Supported documents open with their associated app. For other file types, choose
   **Show in folder**. Local sessions open the original file.

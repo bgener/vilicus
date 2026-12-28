@@ -8,7 +8,7 @@ pub(super) fn tools() -> Vec<Value> {
         project::get_project_tool(),
         tool(
             "list_sessions",
-            "List your direct child sessions and their progress.",
+            "List your direct child sessions and their progress. `task` is `name` under its old name.",
             json!({}),
             &[],
         ),
@@ -21,9 +21,14 @@ pub(super) fn tools() -> Vec<Value> {
         tool(
             "start_session",
             "Start a child worker in your project on this machine with normal provider permissions. Uses the project's start allowance.",
-            json!({"task": string("Task name"), "prompt": string("First instruction"),
-                "provider": {"type":"string","enum":["claude","codex"], "default":"claude"}}),
-            &["task", "prompt"],
+            project::with_name(
+                "What to call the session, at most 40 characters: a short, stable name for its work",
+                json!({
+                    "prompt": string("First instruction"),
+                    "provider": {"type":"string","enum":["claude","codex"], "default":"claude"}
+                }),
+            ),
+            &["prompt"],
         ),
         tool(
             "send",
@@ -31,6 +36,7 @@ pub(super) fn tools() -> Vec<Value> {
             json!({"id": session_id("Your child session"), "text": string("The follow-up instruction")}),
             &["id", "text"],
         ),
+        super::rename_session_tool("Your own session, or one of your direct children."),
         tool(
             "tell_controller",
             "Send an update or coordination request to your own project controller.",
@@ -154,6 +160,7 @@ pub(super) async fn call(
         "read_session" => project::read_session(server, p, args).await,
         "start_session" => project::start_session(server, p, args).await,
         "send" => project::send(server, p, args).await,
+        "rename_session" => project::rename_session(server, Some(p), args).await,
         "tell_controller" => root::tell_controller(server, p, args).await,
         _ => Err(format!("Unknown worker tool: {name}")),
     }

@@ -37,9 +37,72 @@ impl Minimized {
     }
 }
 
+/// eframe's storage key for the window's position and size.
+const KEY_WINDOW: &str = "window";
+
+/// The window's saved place. Windows gives a minimized window no size and a position off the
+/// screen, and eframe saves just that when it closes: the next window would open tiny.
+#[derive(Default)]
+pub struct SavedPlace {
+    /// The place saved last while the window wasn't minimized.
+    good: Option<String>,
+}
+
+impl SavedPlace {
+    /// Starts with the place this window was opened at.
+    pub fn new(storage: Option<&dyn eframe::Storage>) -> SavedPlace {
+        SavedPlace {
+            good: storage.and_then(|s| s.get_string(KEY_WINDOW)),
+        }
+    }
+
+    /// In `App::save`, which runs after eframe saved the place: keeps the good one.
+    pub fn save(&mut self, storage: &mut dyn eframe::Storage, minimized: bool) {
+        if !minimized {
+            self.good = storage.get_string(KEY_WINDOW);
+        } else if let Some(good) = &self.good {
+            storage.set_string(KEY_WINDOW, good.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Store(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for Store {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn a_minimized_window_keeps_its_last_good_place() {
+        use eframe::Storage;
+        let mut store = Store::default();
+        store.set_string(KEY_WINDOW, "opened".into());
+        let mut place = SavedPlace::new(Some(&store));
+        // Minimized since it opened, then moved, then minimized again.
+        for (eframe_saved, minimized, kept) in [
+            ("nowhere", true, "opened"),
+            ("moved", false, "moved"),
+            ("nowhere", true, "moved"),
+        ] {
+            store.set_string(KEY_WINDOW, eframe_saved.into());
+            place.save(&mut store, minimized);
+            assert_eq!(store.get_string(KEY_WINDOW).as_deref(), Some(kept));
+        }
+    }
 
     #[test]
     fn a_shown_window_views() {

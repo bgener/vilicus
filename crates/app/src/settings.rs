@@ -1,17 +1,16 @@
 //! Preferences for this computer. The helper owns background work and installation.
-use std::sync::mpsc;
+use std::{path::PathBuf, sync::mpsc};
 
-use eframe::egui::{self, Align, Button, Color32, Frame, Layout, RichText, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, Button, Layout, RichText, Ui, vec2};
 use vilicus_build::{Build, BuildId};
-use vilicus_helper::{autostart, update};
+use vilicus_helper::{autostart, config, update};
 
 use crate::{
+    dialog::{self, LILAC, button, card, hint, toggle},
     theme::{self, color},
     web_ui::{self, Status},
 };
 
-const LILAC: Color32 = Color32::from_rgb(180, 168, 255);
-const BORDER: Color32 = Color32::from_rgb(51, 52, 63);
 const RELEASES: &str = "https://github.com/drussilla/vilicus/releases/latest";
 
 #[derive(Default)]
@@ -23,6 +22,10 @@ pub(super) struct Settings {
     latest: Option<Result<BuildId, String>>,
     #[cfg(any(windows, target_os = "macos"))]
     install: Option<Result<(), &'static str>>,
+    /// "Update automatically", read when Settings opens.
+    automatic: Option<Result<bool, String>>,
+    /// The `helper.toml` that keeps it; `None`: this computer's.
+    file: Option<PathBuf>,
 }
 
 // The symbols come from the bundled Cascadia Mono NF, including on Linux.
@@ -30,81 +33,9 @@ fn icon(glyph: &str) -> RichText {
     RichText::new(glyph).monospace().size(22.0).color(LILAC)
 }
 
-pub(super) fn hint(ui: &mut Ui, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .size(13.0)
-            .color(Color32::from_rgb(169, 171, 185)),
-    );
-}
-
-pub(super) fn button(text: &str, primary: bool) -> Button<'_> {
-    let fill = if primary {
-        [99, 83, 211]
-    } else {
-        theme::ITEM_SELECTED
-    };
-    Button::new(RichText::new(text).size(13.5).color(Color32::WHITE))
-        .min_size(vec2(0.0, 30.0))
-        .corner_radius(7)
-        .fill(color(fill))
-}
-
-fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(color(theme::SIDEBAR_BG))
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(12)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 7.0;
-            contents(ui);
-        });
-}
-
 fn heading(ui: &mut Ui, glyph: &str, title: &str) {
     ui.label(icon(glyph));
     ui.label(RichText::new(title).size(17.0).strong());
-}
-
-/// A focusable button with checkbox semantics. The switch is drawn inside its hit area.
-fn toggle(ui: &mut Ui, title: &str, detail: &str, on: bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 54.0).max(64.0));
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).size(14.5));
-            hint(ui, detail);
-        });
-        let r = ui
-            .add(Button::new("").frame(false).min_size(vec2(44.0, 32.0)))
-            .accessible_name(title);
-        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, title));
-        let rect = egui::Rect::from_center_size(r.rect.center(), vec2(38.0, 22.0));
-        let fill = if on {
-            color(theme::ACCENT)
-        } else {
-            color([74, 77, 91])
-        };
-        let t = ui.ctx().animate_bool(r.id, on);
-        ui.painter().rect_filled(rect, 11, fill);
-        ui.painter().circle_filled(
-            rect.center() + vec2(16.0 * t - 8.0, 0.0),
-            8.0,
-            Color32::WHITE,
-        );
-        if r.hovered() || r.has_focus() {
-            ui.painter().rect_stroke(
-                rect.expand(2.0),
-                13,
-                Stroke::new(1.0, LILAC),
-                egui::StrokeKind::Outside,
-            );
-        }
-        r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-    })
-    .inner
 }
 
 impl Settings {
@@ -134,6 +65,7 @@ impl Settings {
         if r.clicked() {
             self.open = true;
             self.startup = None;
+            self.automatic = None;
             self.web = Default::default();
         }
     }
@@ -153,50 +85,38 @@ impl Settings {
         let mut close = false;
         let mut restart_clicked = false;
         let size = ctx.content_rect().size();
-        let response = egui::Modal::new(egui::Id::unique("desktop-settings"))
-            .backdrop_color(Color32::from_black_alpha(155))
-            .frame(
-                Frame::window(&ctx.global_style())
-                    .fill(color(theme::WINDOW_BG))
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(16)
-                    .inner_margin(20),
-            )
-            .show(ctx, |ui| {
-                ui.set_width((size.x - 64.0).clamp(200.0, 504.0));
-                ui.set_max_height((size.y - 64.0).max(130.0));
-                ui.visuals_mut().hyperlink_color = LILAC;
-                ui.spacing_mut().button_padding = vec2(11.0, 5.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Settings").size(23.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = ui
-                            .add(
-                                Button::new(RichText::new("×").size(19.0))
-                                    .frame_when_inactive(false),
-                            )
-                            .accessible_name("Close settings")
-                            .clicked();
-                    });
+        let response = dialog::modal(ctx, "desktop-settings").show(ctx, |ui| {
+            ui.set_width((size.x - 64.0).clamp(200.0, 504.0));
+            ui.set_max_height((size.y - 64.0).max(130.0));
+            ui.visuals_mut().hyperlink_color = LILAC;
+            ui.spacing_mut().button_padding = vec2(11.0, 5.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").size(23.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui
+                        .add(Button::new(RichText::new("×").size(19.0)).frame_when_inactive(false))
+                        .accessible_name("Close settings")
+                        .clicked();
                 });
-                ui.add_space(12.0);
-                egui::ScrollArea::vertical()
-                    .max_height((size.y - 116.0).max(80.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        card(ui, |ui| self.general(ui, hidden));
-                        ui.add_space(8.0);
-                        card(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                heading(ui, "\u{f0ac}", "Web UI");
-                                self.web.badge(ui, web);
-                            });
-                            self.web.show(ui, web);
-                        });
-                        ui.add_space(8.0);
-                        card(ui, |ui| restart_clicked = self.updates(ui, build, restart));
-                    });
             });
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical()
+                .max_height((size.y - 116.0).max(80.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    card(ui, |ui| self.general(ui, hidden));
+                    ui.add_space(8.0);
+                    card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            heading(ui, "\u{f0ac}", "Web UI");
+                            self.web.badge(ui, web);
+                        });
+                        self.web.show(ui, web);
+                    });
+                    ui.add_space(8.0);
+                    card(ui, |ui| restart_clicked = self.updates(ui, build, restart));
+                });
+        });
         if close || response.should_close() {
             self.open = false;
         }
@@ -266,13 +186,44 @@ impl Settings {
         }
     }
 
+    /// The "Update automatically" switch; returns whether it is on.
+    fn automatic_switch(&mut self, ui: &mut Ui) -> bool {
+        let file = self.file.clone().unwrap_or_else(config::config_file);
+        let read =
+            || config::auto_update(&file).map_err(|e| format!("Automatic updates are off: {e}"));
+        let automatic = self.automatic.get_or_insert_with(read);
+        // A value that can't be read shows as off, which is how the updater takes it.
+        let on = matches!(automatic, Ok(true));
+        if toggle(
+            ui,
+            "Update automatically",
+            "Check every minute. Install and restart after 30 seconds without input.",
+            on,
+        ) {
+            *automatic = config::set_auto_update(&file, !on)
+                .map(|()| !on)
+                .map_err(|e| format!("Couldn’t change automatic updates: {e}"));
+        }
+        if let Err(error) = automatic {
+            ui.colored_label(crate::sidebar::ERROR, error.as_str());
+        }
+        matches!(automatic, Ok(true))
+    }
+
     fn updates(&mut self, ui: &mut Ui, build: Option<&Build>, restart: bool) -> bool {
         ui.horizontal_wrapped(|ui| {
             heading(ui, "\u{f0ab}", "Updates");
             hint(ui, concat!("Vilicus ", env!("CARGO_PKG_VERSION")));
         });
+        // Only where Vilicus can update itself. Above the restart note: it applies to that too.
+        let automatic =
+            cfg!(any(windows, target_os = "macos")) && build.is_some() && self.automatic_switch(ui);
         if restart {
-            ui.label("Vilicus was updated. Restart the window to finish.");
+            ui.label(if automatic {
+                "Vilicus was updated. The window restarts by itself once Settings is closed and it had no input for 30 seconds."
+            } else {
+                "Vilicus was updated. Restart the window to finish."
+            });
             return ui.add(button("Restart", true)).clicked();
         }
         if let Some(rx) = &self.check {
@@ -293,9 +244,7 @@ impl Settings {
                     .size(12.0)
                     .color(LILAC),
             );
-            if cfg!(any(windows, target_os = "macos")) {
-                hint(ui, "Checks GitHub at startup and every six hours.");
-            } else {
+            if cfg!(not(any(windows, target_os = "macos"))) {
                 hint(ui, "Download and install Linux updates manually.");
             }
         } else {
@@ -437,6 +386,7 @@ mod tests {
             assert!(s.open);
             // Supply a local snapshot without querying the user's login entry.
             s.startup = Some(Ok(false));
+            s.automatic = Some(Ok(true));
             let mut hidden = false;
             let mut show = |events| {
                 frame(width, &ctx, events, |ui| {
@@ -471,11 +421,64 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_switch_is_on_until_turned_off_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("helper.toml");
+        let ctx = egui::Context::default();
+        let mut s = Settings {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        let press = |key| {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            vec![event(true), event(false)]
+        };
+        let render = |s: &mut Settings, events, current: Option<&Build>, restart| {
+            frame(720.0, &ctx, events, |ui| {
+                s.updates(ui, current, restart);
+            })
+        };
+        let supported = cfg!(any(windows, target_os = "macos"));
+        let shown = render(&mut s, vec![], Some(&build()), false);
+        assert_eq!(shown.contains_key("Update automatically"), supported);
+        let dev = render(&mut s, vec![], None, false);
+        assert!(!dev.contains_key("Update automatically"));
+        if !supported {
+            return;
+        }
+        assert_eq!(s.automatic, Some(Ok(true)), "on by default");
+        assert!(!file.exists(), "looking writes nothing");
+        // The switch is the first thing Tab reaches, also while a restart is waiting.
+        render(&mut s, press(egui::Key::Tab), Some(&build()), true);
+        for on in [false, true, false] {
+            render(&mut s, press(egui::Key::Space), Some(&build()), true);
+            assert_eq!(s.automatic, Some(Ok(on)));
+            assert_eq!(config::auto_update(&file).unwrap(), on);
+            let note = render(&mut s, vec![], Some(&build()), true);
+            assert!(note.contains_key("Restart"));
+            let by_hand = "Vilicus was updated. Restart the window to finish.";
+            assert_eq!(note.contains_key(by_hand), !on);
+        }
+        // Read again when Settings opens the next time; unreadable counts as off.
+        std::fs::write(&file, "auto_update = 1").unwrap();
+        s.automatic = None;
+        render(&mut s, vec![], Some(&build()), false);
+        assert!(matches!(s.automatic, Some(Err(_))));
+    }
+
+    #[test]
     fn manual_check_reports_progress_results_and_restart() {
         let ctx = egui::Context::default();
         let (tx, rx) = mpsc::channel();
         let mut s = Settings {
             check: Some(rx),
+            automatic: Some(Ok(false)),
             ..Default::default()
         };
         let render = |s: &mut Settings, current: Option<&Build>, restart| {
@@ -492,6 +495,7 @@ mod tests {
         assert!(!dev.contains_key("Install update"));
         assert!(!dev.contains_key("You’re up to date."));
         s.latest = Some(Ok(BuildId::parse("20261221T111143Z-a6cb32b").unwrap()));
+        // By hand, also with automatic updates off.
         let newer = render(&mut s, Some(&build()), false);
         assert_eq!(
             newer.contains_key("Install update"),

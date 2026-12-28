@@ -75,7 +75,8 @@ pub const MARGIN: i8 = 18;
 /// Width of the project colour stripe.
 const STRIPE_WIDTH: f32 = 4.0;
 
-/// "Acme › Login bug › fix" for a project session (`project` = its name and task), else
+/// "Acme › Login bug › fix" for a project session (`project` = its name and the
+/// session's, left out when empty), else
 /// "Remote PC › fix".
 pub fn header_title(
     ctx: &egui::Context,
@@ -394,6 +395,16 @@ mod tests {
                 "fix"
             ),
             "Acme › Login bug › fix"
+        );
+        assert_eq!(
+            header_title(
+                &egui::Context::default(),
+                Some(("Acme", "")),
+                "Remote PC",
+                "fix"
+            ),
+            "Acme › fix",
+            "a session without a name"
         );
         assert_eq!(
             header_title(&egui::Context::default(), None, "Remote PC", "fix"),

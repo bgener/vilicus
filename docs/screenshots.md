@@ -13,8 +13,8 @@ They use only throwaway data: no real profile, machine name, pairing or phone.
 
    Its settings live in a fresh `%TEMP%\vilicus-onboarding-*` folder, and its background part
    listens on a private loopback port written to that folder's `helper.toml`. Press **Continue
-   to Vilicus**, then create the projects and tasks (the README uses a "Vilicus" project with
-   `cargo test` and `cargo clippy` sessions under "Unit tests", and a one-task "Docs site").
+   to Vilicus**, then create the projects and sessions (the README uses a "Vilicus" project with
+   `cargo test` and `cargo clippy` sessions, and a one-session "Docs site").
 
 2. **A disposable web gateway** for that desktop. Point `APPDATA` and `LOCALAPPDATA` at an
    empty folder, copy the test folder's `helper.toml` into `<folder>\roam\vilicus\`, and run a
@@ -52,7 +52,7 @@ runs Vilicus's hooks, so the states in the sidebar, the feed and the phone are t
 2. Create the "Mobile app" and "Web shop" projects in scratch folders. Put that scratch folder first
    on each project's PATH with **Load direnv** and an `.envrc` (`PATH_add <folder>`). Setting PATH
    before starting Vilicus isn't enough: sessions take theirs from the registry.
-3. Start Claude tasks with these **Arguments** and any first prompt: "Release notes"
+3. Start Claude sessions with these **Arguments** and any first prompt: "Release notes"
    (`--demo notes`), "Login screen" (`--demo login`), "Search page" (`--demo search`) and last
    "Checkout bug" (`--demo checkout`). A real `claude` refuses `--demo` and exits, so a wrong
    PATH shows at once.

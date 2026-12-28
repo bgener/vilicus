@@ -10,10 +10,12 @@ first; this is how to pick a tool.
 | --- | --- |
 | See the projects, their machines and controllers | `list_projects` |
 | Add a project on a machine | `create_project` |
+| Rename a project, also while its controller runs | `rename_project` |
 | See every controller's settings and state | `controllers` |
 | Get work done in a project | `tell_controller` |
 | See sessions, of one project or all | `list_sessions` |
 | Read a session's prompts and replies | `read_session` with its `project` |
+| Rename a session of any project, or your own | `rename_session` |
 | Tell the user something, or ask for a decision | `post` |
 | Read earlier entries and the user's replies | `read_feed` |
 | Manage recurring work | `list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule` |
@@ -22,7 +24,7 @@ first; this is how to pick a tool.
 
 ## Work through the project controllers
 
-You don't start, prompt or end sessions yourself. Send the project's controller a message that
+You don't start, prompt or end sessions yourself; renaming one is all you change in it. Send the project's controller a message that
 stands alone with `tell_controller`: what is wanted, why, and what to report back. If that
 controller isn't running, `controllers` shows its settings; tell the user with `post`.
 

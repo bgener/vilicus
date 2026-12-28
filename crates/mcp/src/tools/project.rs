@@ -6,7 +6,7 @@ use tokio::time::{Duration, Instant};
 use vilicus_client::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, Client, CodexSpawn, FeedAuthor,
     FeedEntry, FeedKind, FeedSession, MessageFrom, NewEntry, Outcome, Screen, SessionInfo,
-    SessionStatus, SessionTurns, Uuid,
+    SessionStatus, SessionTurns, UNNAMED_SESSION, Uuid, session_name,
 };
 use vilicus_helper::check_entry;
 use vilicus_term::{Pos, text_between};
@@ -14,8 +14,8 @@ use vilicus_term::{Pos, text_between};
 use super::{
     Machine, ToolResult, able, done, find, find_ours, id_arg, in_project, links_arg, links_schema,
     machine_named, machines, message_arg, not_ours, now_ms, offline, post_kind, post_kind_schema,
-    required_id, required_text, session_id, since, since_arg, since_turns, string, text_arg, tool,
-    unexpected, unless_paused,
+    required_id, required_text, session_id, session_name_arg, since, since_arg, since_turns,
+    string, text_arg, tool, unexpected, unless_paused,
 };
 use crate::{ANSWER_WITHIN, Server, late};
 
@@ -35,12 +35,19 @@ const FEED_MAX: usize = 100;
 /// The size the sessions `start_session` starts begin at (cols, rows).
 const START_SIZE: (u16, u16) = (120, 30);
 
+/// The arguments `fields` with the session name (`description`).
+pub(super) fn with_name(description: &str, mut fields: Value) -> Value {
+    super::session_name_fields(&mut fields, description);
+    fields
+}
+
 /// A project controller's tools.
 pub(super) fn tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
             "list_sessions",
-            "Your project's sessions on every machine: id, machine, task, provider, role and state \
+            "Your project's sessions on every machine: id, machine, name (null for one without; \
+             `task` is the same label under its old name), provider, role and state \
              (null for a plain session), stuck at start, when the state changed (unix ms), \
              completed turns, the start of the last reply, your messages it took in a row, and \
              the previews of the messages waiting to be typed into it.",
@@ -61,19 +68,21 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "start_session",
-            "Starts a managed session for a task of your project on a machine (default: this \
+            "Starts a managed session of your project on a machine (default: this \
              one). Claude and Codex skip permissions by default. The prompt is typed once \
              the worker is ready. Answers \
-             the new session's id and machine. Counts toward the caps on starts (3 per task \
+             the new session's id and machine. Counts toward the caps on starts (3 per session \
              name and 10 in all a day).",
-            json!({
-                "task": string("The task's name"),
-                "prompt": string("The first prompt"),
-                "machine": string("The machine's name; default: this one"),
-                "provider": {"type": "string", "enum": ["claude", "codex"], "default": "claude"},
-                "skip_permissions": {"type": "boolean", "default": true, "description": "Skip permission prompts. For Codex this also disables sandboxing. Set false to use the provider's configured permissions."},
-            }),
-            &["task", "prompt"],
+            with_name(
+                "What to call the session, at most 40 characters: a short, stable name for its work",
+                json!({
+                    "prompt": string("The first prompt"),
+                    "machine": string("The machine's name; default: this one"),
+                    "provider": {"type": "string", "enum": ["claude", "codex"], "default": "claude"},
+                    "skip_permissions": {"type": "boolean", "default": true, "description": "Skip permission prompts. For Codex this also disables sandboxing. Set false to use the provider's configured permissions."},
+                }),
+            ),
+            &["prompt"],
         ),
         tool(
             "send",
@@ -88,7 +97,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "set_task_repeat",
-            "Schedule one pass of a recurring task in an existing worker on this computer. \
+            "Schedule one pass of a recurring job in an existing worker on this computer. \
              Give the same instruction as its first pass. The first repeat is due after the \
              interval, then runs when idle. Setting the same schedule again keeps its due time. \
              Use zero minutes to stop repeating.",
@@ -99,6 +108,8 @@ pub(super) fn tools() -> Vec<Value> {
             }),
             &["id", "minutes"],
         ),
+        super::rename_session_tool("Any session of your project, yours included."),
+        super::rename_project_tool("your project", json!({}), &["name"]),
         tool(
             "end_session",
             "Ends one of your project's sessions.",
@@ -109,13 +120,15 @@ pub(super) fn tools() -> Vec<Value> {
             "post",
             "Posts an entry to the feed for your project. A needs_you entry waits for the \
              user's answer, which is typed into you.",
-            json!({
-                "kind": post_kind_schema(),
-                "text": string("The entry, 1 to 500 characters"),
-                "task": string("The task it is about"),
-                "links": links_schema(),
-                "session": session_id("The session it is about"),
-            }),
+            with_name(
+                "The name of the session or work it is about",
+                json!({
+                    "kind": post_kind_schema(),
+                    "text": string("The entry, 1 to 500 characters"),
+                    "links": links_schema(),
+                    "session": session_id("The session it is about"),
+                }),
+            ),
             &["kind", "text"],
         ),
         tool(
@@ -159,6 +172,13 @@ pub(super) async fn call(
         "start_session" => start_session(server, p, args).await,
         "send" => send(server, p, args).await,
         "set_task_repeat" => set_task_repeat(server, p, args).await,
+        "rename_session" => rename_session(server, Some(p), args).await,
+        "rename_project" => {
+            if text_arg(args, "project")?.is_some_and(|other| !in_project(Some(&other), p)) {
+                return Err("You can only rename your own project".into());
+            }
+            super::rename_project(server, p, args).await
+        }
         "end_session" => end_session(server, p, args).await,
         "post" => post(server, Some(p), args, None).await,
         "read_feed" => read_feed(server, Some(p), args).await,
@@ -279,6 +299,7 @@ fn session_row(machine: &str, s: &SessionInfo) -> Value {
     json!({
         "id": s.id,
         "machine": machine,
+        "name": s.name(),
         "task": s.task,
         "provider": s.provider(),
         "role": c.map(|c| c.role),
@@ -381,6 +402,7 @@ fn turns(sessions: &[(String, SessionTurns)]) -> Value {
                 let turn = json!({
                     "session": s.id,
                     "machine": machine,
+                    "name": session_name(s.task.as_deref()),
                     "task": s.task,
                     "from": t.from,
                     "prompt": t.prompt,
@@ -429,6 +451,7 @@ async fn screen(
     Ok(ToolResult::json(&json!({
         "session": s.id,
         "machine": machine.name,
+        "name": s.name(),
         "task": s.task,
         "screen": last_bytes(&text, TEXT_MAX),
     })))
@@ -454,7 +477,7 @@ fn last_bytes(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
-/// A worker of `p` for `task` on the named machine (this one by default), within the
+/// A worker of `p` called `name` on the named machine (this one by default), within the
 /// start caps, with `prompt` queued as the controller's. The allowance is asked for only once
 /// that machine can take the start.
 pub(super) async fn start_session(
@@ -464,7 +487,8 @@ pub(super) async fn start_session(
 ) -> Result<ToolResult, String> {
     let client = server.view().await;
     unless_paused(&client)?;
-    let task = required_text(args, "task")?;
+    // The caps count a session without a name like any other name.
+    let task = session_name_arg(args)?.unwrap_or_else(|| UNNAMED_SESSION.to_owned());
     let prompt = message_arg(args, "prompt")?;
     let provider = match text_arg(args, "provider")?.as_deref() {
         None | Some("claude") => AgentProvider::Claude,
@@ -593,6 +617,45 @@ async fn set_task_repeat(server: &Server, p: &str, args: &Value) -> Result<ToolR
     }))
 }
 
+/// Names one session, found by its id alone (the server's own by default): any session may
+/// rename itself, a worker also its direct children, a project's controller any session of `p`,
+/// the root controller (`p` none) any session of a project.
+pub(super) async fn rename_session(
+    server: &Server,
+    p: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, String> {
+    let client = server.view().await;
+    unless_paused(&client)?;
+    let name = text_arg(args, "name")?.ok_or("name is required")?;
+    let label = match name.trim() {
+        "" => UNNAMED_SESSION,
+        name => name,
+    };
+    let id = id_arg(args, "id")?
+        .or(server.own_session)
+        .ok_or("id is required")?;
+    let own = Some(id) == server.own_session;
+    let all = machines(&client);
+    let (m, s) = match p {
+        Some(p) => find_ours(&all, id, p)?,
+        None => find(&all, id)
+            .filter(|(_, s)| own || s.project.is_some())
+            .map(|(m, s)| (m, s.clone()))
+            .ok_or_else(|| format!("{id} is not a session of a project"))?,
+    };
+    if server.role == crate::Role::Worker && !own && !worker_child(server.own_session, m, &s) {
+        return Err("Choose your own session or one of your direct child sessions".into());
+    }
+    offline(&all[m])?;
+    let request = client.set_task(m, id, label);
+    done(server.outcome(&client, m, request).await?)?;
+    Ok(ToolResult::ok(match session_name(Some(label)) {
+        Some(name) => format!("{id} is now called {name}"),
+        None => format!("{id} has no name now: it shows its program's title"),
+    }))
+}
+
 /// Ends session `id` of `p` (never the server's own): done once its machine no longer lists
 /// it.
 async fn end_session(server: &Server, p: &str, args: &Value) -> Result<ToolResult, String> {
@@ -638,7 +701,7 @@ pub(super) async fn post(
     let (task, links, session) = if summary {
         (None, Vec::new(), None)
     } else {
-        let task = text_arg(args, "task")?.filter(|t| !t.trim().is_empty());
+        let task = session_name_arg(args)?;
         let session = match p {
             Some(_) => id_arg(args, "session")?,
             None => None,

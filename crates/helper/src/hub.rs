@@ -6,7 +6,7 @@ use std::{
     hint::black_box,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -20,7 +20,7 @@ use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo,
     ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo, MemberInfo,
     MessageFrom, NeedsYouNote, NewEntry, PeerMsg, ProjectInfo, SessionInfo, SessionStatus,
-    SessionTurns,
+    SessionTurns, session_name,
 };
 use vilicus_secure::NetworkKey;
 
@@ -293,12 +293,23 @@ pub struct Hub {
     /// (`wait_for_hosts`): only then does the supervisor start controllers, so that it never
     /// starts a second one beside one on its way back.
     settled: AtomicBool,
+    /// Held by the supervisor through each check, and by a rename of a project, which would look
+    /// to it as if the controller had gone. Taken before every other lock.
+    supervising: Mutex<()>,
+    /// The names of the projects renamed since the start, by the key each had: a session whose
+    /// start began under the old name (direnv may take long) gets the new one. A start holds it
+    /// from there until its session is listed, so a rename finds every session. Taken before
+    /// every lock but `supervising`.
+    renamed: RwLock<HashMap<String, String>>,
     /// Dropped with the hub, which ends the hourly pruning (`feed::spawn_pruning`).
     _pruning: mpsc::Sender<()>,
 }
 
 /// How many failed messages `Hub::failures` keeps.
 const FAILURES_KEPT: usize = 64;
+/// Why a project isn't renamed while a controller from before `Record::follows_rename` runs.
+const OLDER_CONTROLLER: &str = "Its controller was started by an older Vilicus and only knows the \
+                                old name. Turn it off and on again, then rename the project";
 /// Why a reply to Vilicus's own "needs you" is refused: no one would read it.
 const VILICUS_ENTRY: &str = "Open the session to answer";
 
@@ -398,6 +409,8 @@ impl Hub {
             allowances,
             clock,
             settled: AtomicBool::new(false),
+            supervising: Mutex::new(()),
+            renamed: RwLock::default(),
             _pruning: pruning,
         });
         // What the hooks spooled while no background part ran led to, before any newer one.
@@ -488,14 +501,17 @@ impl Hub {
     /// `controllers::spawn_supervisor`). Blocking: saves `controllers.toml`.
     pub fn set_controller(&self, s: ControllerSettings) -> Result<(), String> {
         // The projects' lock before (never under) the controllers'.
+        // Held until it is saved: a rename in between would leave a setting under the old name.
+        let projects = self.projects.lock().unwrap();
         let here = (s.project.as_deref())
-            .and_then(|name| self.projects.lock().unwrap().get(name))
+            .and_then(|name| projects.get(name))
             .map(|p| p.name);
         let me = self.machine_id().unwrap_or_default();
         let project = s.project.clone();
         let now = self.now();
         let local = self.clock.local(now);
         let set = (self.controllers).set(s, here, self.hostname(), me, now, Some(local));
+        drop(projects);
         // A file read again may bring a pause.
         self.interrupt_if_paused();
         if set.is_ok() {
@@ -602,6 +618,11 @@ impl Hub {
     /// connected yet (see [`Hub::wait_for_hosts`]): late, not gone.
     pub(crate) fn late_sessions(&self) -> Vec<Uuid> {
         self.hosts.late()
+    }
+
+    /// Keeps projects from being renamed while the supervisor looks at the controllers.
+    pub(crate) fn supervising(&self) -> MutexGuard<'_, ()> {
+        crate::link::lock(&self.supervising)
     }
 
     /// The controllers' settings, claims and pause here (for the supervisor).
@@ -1104,7 +1125,9 @@ impl Hub {
             }
             let credential = Uuid::new_v4();
             let id = crate::claude::mcp_session_id(credential);
-            let name = entry.task.clone().unwrap_or_else(|| entry.cwd.clone());
+            let name = session_name(entry.task.as_deref())
+                .unwrap_or(&entry.cwd)
+                .to_owned();
             let req = entry.request();
             if let Err(e) = self.spawn_session(credential, req, Some((old, &entry))) {
                 retry.extend([old, id]);
@@ -1583,13 +1606,21 @@ impl Hub {
         let renamed = (previous_name.as_deref())
             .filter(|previous| previous.trim() != p.name)
             .map(key);
+        let me = self.machine_id().unwrap_or_default();
+        let _supervising = renamed.is_some().then(|| self.supervising());
+        let new_key = key(&p.name);
         if let Some(previous) = &renamed {
             // Before the folder is created; `rename` checks again.
             (self.controllers)
-                .check_rename(previous, &p.name)
+                .check_rename(previous, &p.name, me)
                 .map_err(SetError::Refused)?;
+            if *previous != new_key && self.controller_is_older(previous) {
+                return Err(SetError::Refused(OLDER_CONTROLLER.into()));
+            }
         }
-        let me = self.machine_id().unwrap_or_default();
+        // Waits for the starts on their way only when it changes.
+        let reused = || self.renamed.read().unwrap().contains_key(&new_key);
+        let mut names = (renamed.is_some() || reused()).then(|| self.renamed.write().unwrap());
         let mut projects = self.projects.lock().unwrap();
         p.description = description.unwrap_or_else(|| {
             previous_name
@@ -1598,21 +1629,28 @@ impl Hub {
                 .map(|existing| existing.description)
                 .unwrap_or_default()
         });
-        // The controller's settings first: they are put back if `projects.toml` can't be saved.
-        let new_key = key(&p.name);
+        // The controller's settings and its role file first: they are put back if
+        // `projects.toml` can't be saved.
         let mut moved = None;
         let stored = projects
             .store_with(p, previous_name.as_deref(), missing, |stored| {
                 if let Some(previous) = &renamed {
-                    moved = self.controllers.rename(previous, &stored.name, me)?;
+                    moved = (self.controllers).rename(previous, &stored.name, me, self.now())?;
+                    if let Some(before) = &moved {
+                        self.rename_prompts(previous, &new_key, (before, &stored.name))?;
+                    }
                 }
                 Ok(())
             })
             .map_err(|e| {
-                let undone = match &moved {
-                    Some(before) => self.controllers.rename(&new_key, before, me),
-                    None => return e,
+                let (Some(before), Some(previous)) = (&moved, &renamed) else {
+                    return e;
                 };
+                let undone =
+                    (self.controllers.rename(&new_key, before, me, self.now())).and_then(|name| {
+                        let name = name.unwrap_or_default();
+                        self.rename_prompts(previous, previous, (&name, before))
+                    });
                 let Err(why) = undone else { return e };
                 let e = format!(
                     "{}. Its controller's settings are under the new name now: {why}",
@@ -1641,8 +1679,74 @@ impl Hub {
                 claude.rename_project(&previous, &stored.name);
             }
         }
+        if let Some(names) = &mut names {
+            // A project of this name is meant from now on.
+            names.remove(&new_key);
+        }
+        if let (Some(previous), Some(names)) = (&renamed, &mut names) {
+            for name in names.values_mut().filter(|name| key(name) == *previous) {
+                name.clone_from(&stored.name);
+            }
+            if *previous != new_key {
+                names.insert(previous.clone(), stored.name.clone());
+            }
+            self.allowances.rename(previous, &new_key);
+            self.feed.rename_project(previous, &stored.name, self.now());
+            if let Some(before) = &moved {
+                self.tell_renamed(&new_key, before, &stored.name);
+            }
+        }
         self.changed(&projects);
         Ok(stored)
+    }
+
+    /// Whether the controller of project `k` (a key) that is on here runs in a session whose
+    /// tools only know the project's name from its start (an older Vilicus started it).
+    fn controller_is_older(&self, k: &str) -> bool {
+        let Some(claude) = &self.claude else {
+            return false;
+        };
+        let project = |p: Option<&str>| p.is_some_and(|p| key(p) == k);
+        let on = (self.controllers.list().iter())
+            .any(|c| c.settings.on && project(c.settings.project.as_deref()));
+        let late = self.hosts.late();
+        on && (claude.controllers().iter()).any(|r| {
+            r.role == ClaudeRole::Controller
+                && project(r.project.as_deref())
+                && !r.follows_rename
+                && (self.hosts.get(r.id).is_some() || late.contains(&r.id))
+        })
+    }
+
+    /// The role files of the controller of the project labelled `labelled` (a key), whose
+    /// setting is under the key `k` now, name the project `names.1` instead of `names.0`.
+    fn rename_prompts(&self, labelled: &str, k: &str, names: (&str, &str)) -> Result<(), String> {
+        let Some(claude) = &self.claude else {
+            return Ok(());
+        };
+        let controllers = self.controllers.list();
+        let setting = (controllers.iter())
+            .find(|c| (c.settings.project.as_deref()).is_some_and(|p| key(p) == k));
+        let instructions = setting.map_or("", |c| c.settings.instructions.as_str());
+        crate::controllers::rename_prompts(claude, labelled, names, instructions)
+    }
+
+    /// Tells the controller of project `k` (a key) running here that the project's name changed.
+    fn tell_renamed(&self, k: &str, from: &str, to: &str) {
+        let running = (self.controllers.list().into_iter())
+            .find(|c| c.settings.on && (c.settings.project.as_deref()).is_some_and(|p| key(p) == k))
+            .and_then(|c| c.session);
+        if let Some(id) = running
+            && let Err(e) = self.queue_held(
+                id,
+                MessageFrom::Vilicus,
+                crate::controllers::renamed_note(from, to),
+            )
+        {
+            log::line(format!(
+                "session {id}: can't tell the controller of {to} its project's new name: {e}"
+            ));
+        }
     }
 
     /// Removes a project. Its sessions keep running and keep their labels. Blocking: reads
@@ -1654,8 +1758,9 @@ impl Hub {
         Ok(())
     }
 
-    /// Changes the task label of session `id`, which must be in a project. The controllers'
-    /// task names are refused.
+    /// Names session `id` (its `task` label): one in a project, or the root controller's. The
+    /// names Vilicus gives its controllers are refused; a controller keeps its role whatever
+    /// it is called. `.` (`UNNAMED_SESSION`) clears the name.
     pub fn set_task(&self, id: Uuid, task: &str) -> Result<(), String> {
         let task = check_task_name(task)?;
         let projects = self.projects.lock().unwrap();
@@ -1664,8 +1769,11 @@ impl Hub {
             .get(id)
             .ok_or_else(|| format!("unknown session {id}"))?;
         let (project, _) = session.labels();
-        if project.is_none() {
-            return Err("Only sessions in a project have a task".into());
+        let root = || {
+            (self.claude.as_ref()).is_some_and(|claude| claude.role(id) == Some(ClaudeRole::Root))
+        };
+        if project.is_none() && !root() {
+            return Err("Only sessions in a project can be renamed".into());
         }
         if let Some(claude) = &self.claude {
             claude.set_task(id, &task);
@@ -1677,7 +1785,7 @@ impl Hub {
             .unwrap()
             .observe(&session.info(), None)
         {
-            log::line(format!("Cannot save task label for restore: {e}"));
+            log::line(format!("Cannot save the session name for restore: {e}"));
         }
         self.changed(&projects);
         Ok(())
@@ -1813,7 +1921,7 @@ impl Hub {
                 .map_err(refused)?,
             // The root controller (`Root controller`, in its own folder) is in no project.
             None if task.is_some() && role != ClaudeRole::Root => {
-                return Err(refused("A task needs a project".into()));
+                return Err(refused("A session name needs a project".into()));
             }
             None => Start {
                 cwd,
@@ -1822,11 +1930,18 @@ impl Hub {
                 env: self.inherited().clone().unwrap_or_default(),
                 project: None,
                 task: task
-                    .map(|t| check_name("Task", &t))
+                    .map(|t| check_name("Session", &t))
                     .transpose()
                     .map_err(refused)?,
             },
         };
+        // Renamed since its name was looked up; from here on a rename waits for this session.
+        let renamed = self.renamed.read().unwrap();
+        if let Some(project) = &mut start.project
+            && let Some(name) = renamed.get(&key(project))
+        {
+            project.clone_from(name);
+        }
         let shell = restore.map(|(_, e)| e.shell.clone()).unwrap_or_else(|| {
             if cfg!(unix) && claude.is_some() {
                 "/bin/sh".into()
@@ -2290,7 +2405,7 @@ impl Hub {
         reserved_ok: bool,
     ) -> Result<Start, String> {
         let task = match task {
-            Some(task) if reserved_ok => Some(check_name("Task", &task)?),
+            Some(task) if reserved_ok => Some(check_name("Session", &task)?),
             Some(task) => Some(check_task_name(&task)?),
             None => None,
         };
@@ -2517,6 +2632,79 @@ mod tests {
     use super::*;
     #[cfg(windows)]
     use crate::direnv::fake_direnv;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_project_keeps_its_name_while_an_older_vilicuss_controller_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(HubConfig {
+            shell: crate::shell::default_shell(),
+            claude: Some(ClaudeConfig {
+                command_override: Some("Start-Sleep 600".into()),
+                ..ClaudeConfig::new(
+                    dir.path().join("claude"),
+                    crate::channel::scratch_pipe_name("older-hooks"),
+                    "not-run.exe".into(),
+                )
+            }),
+            controller_timing: ControllerTiming {
+                check_every: Duration::from_millis(50),
+                ..ControllerTiming::default()
+            },
+            ..HubConfig::default()
+        });
+        let named = |name: &str| ProjectInfo {
+            description: String::new(),
+            name: name.into(),
+            color: "#7C6CF2".into(),
+            folder: dir.path().to_string_lossy().into_owned(),
+            direnv: false,
+        };
+        let acme = |on| ControllerSettings {
+            project: Some("Acme".into()),
+            on,
+            folder: None,
+            instructions: String::new(),
+            codex_skip_permissions: false,
+            provider: AgentProvider::Claude,
+            schedules: None,
+            summary_time: "09:00".into(),
+        };
+        let session = || {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(id) = hub.controllers()[0].session {
+                    return id;
+                }
+                assert!(Instant::now() < end, "no controller session");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        hub.set_project(named("Acme"), None).unwrap();
+        hub.set_controller(acme(true)).unwrap();
+        let old = session();
+        hub.claude().unwrap().test_older(old);
+        let refused = hub.set_project(named("Globex"), Some("Acme".into()));
+        assert_eq!(refused, Err(OLDER_CONTROLLER.into()));
+        assert_eq!(hub.projects()[0].name, "Acme");
+        assert_eq!(hub.controllers()[0].session, Some(old));
+        // By case only, its tools still find the project.
+        hub.set_project(named("ACME"), Some("Acme".into())).unwrap();
+        // Off and on again, its tools follow the name.
+        hub.set_controller(acme(false)).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while hub.hosts.get(old).is_some() {
+            assert!(Instant::now() < end, "it never ended");
+            thread::sleep(Duration::from_millis(20));
+        }
+        hub.set_controller(acme(true)).unwrap();
+        let new = session();
+        hub.set_project(named("Globex"), Some("ACME".into()))
+            .unwrap();
+        assert_eq!(hub.controllers()[0].session, Some(new));
+        hub.controllers.stop();
+        hub.end_all();
+    }
 
     #[test]
     fn token_comparison() {
@@ -2911,13 +3099,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = TestHub::new(unused_direnv());
         let e = hub.spawn(request("", None, Some("Login bug"))).unwrap_err();
-        assert_eq!(e.to_string(), "A task needs a project");
+        assert_eq!(e.to_string(), "A session name needs a project");
         hub.set_project(project("Acme", dir.path(), false), None)
             .unwrap();
         let e = hub
             .spawn(request("", Some("Acme"), Some(&"a".repeat(41))))
             .unwrap_err();
-        assert_eq!(e.to_string(), "Task names must be 1–40 characters");
+        assert_eq!(e.to_string(), "Session names must be 1–40 characters");
         assert!(hub.list().is_empty());
     }
 
@@ -3021,7 +3209,7 @@ mod tests {
         let plain = hub.spawn(request("", None, None)).unwrap();
         assert_eq!(
             hub.set_task(plain.id, "Invoice export"),
-            Err("Only sessions in a project have a task".into())
+            Err("Only sessions in a project can be renamed".into())
         );
         assert_eq!(labels(&hub, plain.id), (None, None));
 
@@ -3032,7 +3220,7 @@ mod tests {
         assert_eq!(labels(&hub, s.id), some("Acme", "Invoice export"));
         assert_eq!(
             hub.set_task(s.id, ""),
-            Err("Task names must be 1–40 characters".into())
+            Err("Session names must be 1–40 characters".into())
         );
         assert_eq!(labels(&hub, s.id), some("Acme", "Invoice export"));
 

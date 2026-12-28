@@ -5,7 +5,7 @@
 //! baseline, the machines, what gathers for the next report), and [`messages`] makes the lines
 //! into what is queued for the controller.
 //!
-//! A line is the exact report copy without its tag: `<Project> · "<task>" (<machine>, <first 4
+//! A line is the exact report copy without its tag: `<Project> · "<session name>" (<machine>, <first 4
 //! hex of id>) finished: <reply start>`, the same opening then `is waiting for an answer:
 //! <message>`, `is stuck at start` or `ended`, and `<Project> · problem: <entry text>`.
 
@@ -17,7 +17,7 @@ use std::{
 use tokio::time::Instant;
 use vilicus_client::{
     ClaudeRole, ClaudeState, ConnState, FeedAuthor, FeedEntry, FeedKind, MachineState, MessageFrom,
-    SessionInfo, Uuid,
+    SessionInfo, Uuid, session_name,
 };
 use vilicus_helper::{
     claude::{MESSAGE_MAX, REPORT_QUOTE_CHARS, collapse},
@@ -32,7 +32,7 @@ use crate::settled;
 pub(crate) const GATHER: Duration = Duration::from_secs(2);
 /// At most this many report lines wait, the newest.
 const WAITING_MAX: usize = 100;
-/// A session without a task, as the window names it.
+/// What a report calls a session without a name.
 const UNTITLED: &str = "Untitled";
 /// The key of machine 0 (see [`machine_key`]).
 const THIS_COMPUTER: &str = "this computer";
@@ -43,7 +43,7 @@ pub(crate) struct Seen {
     pub(crate) state: Option<ClaudeState>,
     pub(crate) stuck: bool,
     pub(crate) turns: u32,
-    /// Its machine's name and its task, for the report once it is gone.
+    /// Its machine's name and its own, for the report once it is gone.
     pub(crate) machine: String,
     pub(crate) task: Option<String>,
 }
@@ -186,11 +186,9 @@ pub(crate) fn reports(
     out
 }
 
-/// `<Project> · "<task>" (<machine>, <first 4 hex of id>)`.
+/// `<Project> · "<session name>" (<machine>, <first 4 hex of id>)`.
 fn opening(project: &str, task: Option<&str>, machine: &str, id: Uuid) -> String {
-    let task = (task.map(str::trim))
-        .filter(|t| !t.is_empty())
-        .unwrap_or(UNTITLED);
+    let task = session_name(task).unwrap_or(UNTITLED);
     let id = id.to_string();
     format!("{project} · \"{task}\" ({machine}, {})", &id[..4])
 }
@@ -357,7 +355,13 @@ impl Watch {
             .map(|(id, was)| (*id, was.clone()))
             .collect();
         let reports = reports(project, own, &before, &listed, &problems);
-        for id in before.keys() {
+        // A session listed under another project stays as it was seen: when a project is renamed,
+        // the labels change one after the other, and what it did in between is news after that.
+        let elsewhere: HashSet<Uuid> = (listed.iter())
+            .filter(|(_, s)| !reported(s, project, own))
+            .map(|(_, s)| s.id)
+            .collect();
+        for id in before.keys().filter(|id| !elsewhere.contains(id)) {
             self.seen.remove(id);
             self.on.remove(id);
         }

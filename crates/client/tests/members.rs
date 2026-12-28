@@ -510,7 +510,7 @@ fn terminal_file_direct_cancellation_and_changed_source_discard_partial_files() 
         task: None,
         local: false,
     };
-    let folder = dest.path().join("Vilicus/Other sessions/No task");
+    let folder = dest.path().join("Vilicus/Other sessions/Unnamed session");
     let job = c
         .client
         .download(0, target.clone(), Some(dest.path().into()));

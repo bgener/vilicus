@@ -23,7 +23,10 @@ use sha2::{Digest, Sha256};
 use vilicus_build::{Arch, Build, BuildId, testing::fake_exe};
 use vilicus_helper::{
     Hub, HubConfig,
-    update::{Checked, MAX_SIZE, Placed, UpdateConfig, check_release, record_failed},
+    config::set_auto_update,
+    update::{
+        CHECK_EVERY, Checked, Checker, MAX_SIZE, Placed, Trigger, UpdateConfig, Wake, record_failed,
+    },
 };
 use vilicus_protocol::{ClientMsg, FEATURE_UPDATE, FailedUpdate, ServerMsg};
 use vilicus_release::{WINDOWS, testing as signing};
@@ -159,6 +162,27 @@ fn zip(name: &str, bytes: &[u8]) -> Vec<u8> {
         .unwrap();
     archive.write_all(bytes).unwrap();
     archive.finish().unwrap().into_inner()
+}
+
+/// One automatic check that really waits.
+fn check_release(
+    hub: &Hub,
+    fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let wait = |timeout| {
+        std::thread::sleep(timeout);
+        Wake::Timeout
+    };
+    Checker::new(hub, wait, fetch).check(Trigger::Automatic)
+}
+
+/// What a check says when `on_placed` returns, as the tests' does.
+const NOT_TAKEN_OVER: &str = "couldn't take over";
+
+/// [`release`] with an installing config: the file is in place and was handed over.
+fn install(hub: &Hub, bytes: &[u8]) {
+    let e = release(hub, bytes).unwrap_err();
+    assert!(e.to_string().contains(NOT_TAKEN_OVER), "{e:#}");
 }
 
 fn release(hub: &Hub, bytes: &[u8]) -> anyhow::Result<()> {
@@ -503,13 +527,13 @@ async fn install_waits_for_a_quiet_moment() {
     let installing = tokio::task::spawn_blocking({
         let hub = hub.clone();
         let bytes = bytes.clone();
-        move || release(&hub, &bytes)
+        move || install(&hub, &bytes)
     });
     // Typing goes on for 1 s, then stops.
     tokio::time::sleep(Duration::from_secs(1)).await;
     typing.store(false, Ordering::Relaxed);
     let (_typist, last_input) = typer.await.unwrap();
-    installing.await.unwrap().unwrap();
+    installing.await.unwrap();
     let h = handed_over(handed, TIMEOUT).await.expect("on_placed");
     assert!(
         h.at >= last_input + quiet,
@@ -532,7 +556,7 @@ async fn an_installed_file_is_in_place_and_handed_over() {
     let exe = cfg.exe.clone();
     let (_, hub) = start_hub(cfg).await;
     let bytes = good(NEWER);
-    release(&hub, &bytes).unwrap();
+    install(&hub, &bytes);
     let h = handed_over(handed, TIMEOUT).await.expect("on_placed");
     assert_eq!(h.build, id(NEWER));
     assert_eq!(h.placed.exe, exe);
@@ -572,7 +596,7 @@ async fn a_rollback_leaves_a_manifest_that_no_longer_matches_the_exe() {
     let exe = cfg.exe.clone();
     let (_, hub) = start_hub(cfg).await;
     let bytes = good(NEWER);
-    release(&hub, &bytes).unwrap();
+    install(&hub, &bytes);
     let h = handed_over(handed, TIMEOUT).await.expect("on_placed");
     let manifest_path = dir.path().join(vilicus_release::FILE_NAME);
     let text = fs::read_to_string(&manifest_path).unwrap();
@@ -595,4 +619,276 @@ async fn a_rollback_leaves_a_manifest_that_no_longer_matches_the_exe() {
     vilicus_helper::update::put_back(&h.placed).unwrap();
     assert_eq!(fs::read(&exe).unwrap(), RUNNING_BYTES);
     assert!(covers_exe(&verified.manifest).is_err());
+}
+
+/// What the worker asked for: `None` for the manifest, else the build of the archive.
+type Fetched = Arc<Mutex<Vec<&'static str>>>;
+
+/// A fake GitHub whose latest release is `build` with `bytes` as its exe; without bytes, the
+/// archive isn't there (yet).
+fn github(
+    build: &'static str,
+    bytes: Option<Vec<u8>>,
+    fetched: &Fetched,
+) -> impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>> + use<> {
+    let fetched = fetched.clone();
+    let good = good(build);
+    move |name, _| {
+        if name == vilicus_release::FILE_NAME {
+            fetched.lock().unwrap().push("manifest");
+            return Ok(manifest(build, good.len() as u64, &sha(&good)).into_bytes());
+        }
+        fetched.lock().unwrap().push("archive");
+        let bytes = bytes.as_ref().ok_or_else(|| anyhow::anyhow!("404"))?;
+        Ok(zip("vilicus.exe", bytes))
+    }
+}
+
+fn count(fetched: &Fetched, what: &str) -> usize {
+    fetched
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| **f == what)
+        .count()
+}
+
+/// Answers the worker's waits from `script`, then stops it; keeps how long each was to be.
+fn script(script: Vec<Wake>, waits: &Arc<Mutex<Vec<Duration>>>) -> impl FnMut(Duration) -> Wake {
+    let waits = waits.clone();
+    let mut script = script.into_iter();
+    move |timeout| {
+        waits.lock().unwrap().push(timeout);
+        script.next().unwrap_or(Wake::Stop)
+    }
+}
+
+/// The scratch `helper.toml` with the "Update automatically" switch.
+fn switch(dir: &Path, on: bool) -> PathBuf {
+    let file = dir.join("helper.toml");
+    set_auto_update(&file, on).unwrap();
+    file
+}
+
+#[tokio::test]
+async fn the_worker_checks_at_once_and_then_every_minute() {
+    let (_, hub, setup) = start(running(true)).await;
+    let (fetched, waits) = (Fetched::default(), Arc::default());
+    Checker::new(
+        &hub,
+        script(vec![Wake::Timeout; 3], &waits),
+        github(RUNNING, None, &fetched),
+    )
+    .run();
+    // Only the manifest: the release is the running build.
+    assert_eq!(*fetched.lock().unwrap(), ["manifest"; 4]);
+    assert_eq!(*waits.lock().unwrap(), [Duration::from_secs(60); 4]);
+    assert!(setup.checked.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn switched_off_nothing_is_fetched_until_someone_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    for broken in [false, true] {
+        let (mut cfg, checked) = config(
+            dir.path().join("vilicus.exe"),
+            running(true),
+            dir.path().join("failed.toml"),
+        );
+        let settings = switch(dir.path(), false);
+        if broken {
+            // It may say off.
+            fs::write(&settings, "auto_update = fal").unwrap();
+        }
+        cfg.settings = Some(settings);
+        let (_, hub) = start_hub(cfg).await;
+        let (fetched, waits) = (Fetched::default(), Arc::default());
+        Checker::new(
+            &hub,
+            script(vec![Wake::Timeout; 3], &waits),
+            github(NEWER, Some(good(NEWER)), &fetched),
+        )
+        .run();
+        assert!(fetched.lock().unwrap().is_empty(), "broken: {broken}");
+        Checker::new(
+            &hub,
+            script(vec![Wake::Asked], &waits),
+            github(NEWER, Some(good(NEWER)), &fetched),
+        )
+        .run();
+        assert_eq!(*fetched.lock().unwrap(), ["manifest", "archive"]);
+        assert_eq!(checked.try_recv().unwrap().build, id(NEWER));
+    }
+}
+
+#[tokio::test]
+async fn turning_the_switch_on_counts_from_the_next_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut cfg, checked) = config(
+        dir.path().join("vilicus.exe"),
+        running(true),
+        dir.path().join("failed.toml"),
+    );
+    let settings = switch(dir.path(), false);
+    cfg.settings = Some(settings.clone());
+    let (_, hub) = start_hub(cfg).await;
+    let fetched = Fetched::default();
+    let mut waits = 0;
+    let wait = |_| {
+        waits += 1;
+        if waits == 2 {
+            set_auto_update(&settings, true).unwrap();
+        }
+        if waits < 3 { Wake::Timeout } else { Wake::Stop }
+    };
+    Checker::new(&hub, wait, github(NEWER, Some(good(NEWER)), &fetched)).run();
+    assert_eq!(*fetched.lock().unwrap(), ["manifest", "archive"]);
+    assert_eq!(checked.try_recv().unwrap().build, id(NEWER));
+}
+
+#[tokio::test]
+async fn a_failing_build_is_downloaded_less_and_less_often() {
+    let (_, hub, setup) = start(running(true)).await;
+    let fetched = Fetched::default();
+    let mut checker = Checker::new(&hub, |_| Wake::Stop, github(NEWER, None, &fetched));
+    let mut tried = Vec::new();
+    for check in 1..=200 {
+        let before = count(&fetched, "archive");
+        let failed = checker.check(Trigger::Automatic).is_err();
+        let downloads = count(&fetched, "archive") - before;
+        assert_eq!(failed, downloads == 1, "check {check}");
+        if failed {
+            tried.push(check);
+        }
+    }
+    assert_eq!(tried, [1, 3, 7, 15, 31, 63, 124, 185]);
+    // Every check still looks for another release, and asking tries at once.
+    assert_eq!(count(&fetched, "manifest"), 200);
+    checker.check(Trigger::Asked).unwrap_err();
+    assert_eq!(count(&fetched, "archive"), tried.len() + 1);
+    assert!(setup.temp_files().is_empty());
+}
+
+#[tokio::test]
+async fn another_build_is_tried_at_once_after_a_failing_one() {
+    const NEWEST: &str = "20261125T140000Z-ddddddd";
+    let (_, hub, setup) = start(running(true)).await;
+    let fetched = Fetched::default();
+    let mut broken = github(NEWER, None, &fetched);
+    let mut fixed = github(NEWEST, Some(good(NEWEST)), &fetched);
+    let mut manifests = 0;
+    let mut checker = Checker::new(
+        &hub,
+        |_| Wake::Stop,
+        |name: &str, limit| {
+            manifests += u32::from(name == vilicus_release::FILE_NAME);
+            if manifests < 3 {
+                broken(name, limit)
+            } else {
+                fixed(name, limit)
+            }
+        },
+    );
+    checker.check(Trigger::Automatic).unwrap_err();
+    checker.check(Trigger::Automatic).unwrap();
+    checker.check(Trigger::Automatic).unwrap();
+    assert_eq!(setup.checked.try_recv().unwrap().build, id(NEWEST));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_the_switch_off_discards_an_update_that_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    // Never quiet in this test.
+    let (mut cfg, handed) = install_config(dir.path(), Duration::from_secs(3600));
+    let settings = switch(dir.path(), true);
+    cfg.settings = Some(settings.clone());
+    let (_, hub) = start_hub(cfg).await;
+    let fetched = Fetched::default();
+    let mut polls = 0;
+    let wait = |timeout| {
+        if timeout == CHECK_EVERY {
+            // The waiting update is gone, and the next check would be the timer's.
+            return if polls < 100 {
+                polls = 100;
+                Wake::Timeout
+            } else {
+                Wake::Stop
+            };
+        }
+        assert_eq!(timeout, Duration::from_secs(1));
+        assert_eq!(temp_files(dir.path()).len(), 1, "it waits, downloaded");
+        polls += 1;
+        if polls == 50 {
+            set_auto_update(&settings, false).unwrap();
+        }
+        Wake::Timeout
+    };
+    Checker::new(&hub, wait, github(NEWER, Some(good(NEWER)), &fetched)).run();
+    assert_eq!(
+        *fetched.lock().unwrap(),
+        ["manifest", "archive"],
+        "downloaded once, and not again with the switch off"
+    );
+    assert!(temp_files(dir.path()).is_empty());
+    assert_eq!(
+        fs::read(dir.path().join("vilicus.exe")).unwrap(),
+        RUNNING_BYTES
+    );
+    assert!(handed.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_someone_asked_for_is_installed_with_the_switch_off() {
+    // Asked for from the start, and asked for while an automatic one waits.
+    for asked_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cfg, handed) = install_config(dir.path(), Duration::from_secs(1));
+        let settings = switch(dir.path(), !asked_first);
+        cfg.settings = Some(settings.clone());
+        let (addr, hub) = start_hub(cfg).await;
+        // Input just now, so that the update has to wait.
+        let mut typist = connect(addr).await;
+        let session = common::spawn(&mut typist, "").await;
+        let input = ClientMsg::Input {
+            id: session.id,
+            data: b"x".to_vec(),
+        };
+        send(&mut typist, input).await;
+        let until = Instant::now() + TIMEOUT;
+        while hub.idle_for() > Duration::from_millis(150) {
+            assert!(Instant::now() < until, "the input never arrived");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let again = ClientMsg::Input {
+                id: session.id,
+                data: b"x".to_vec(),
+            };
+            send(&mut typist, again).await;
+        }
+        let fetched = Fetched::default();
+        let mut asked = false;
+        let wait = |timeout: Duration| {
+            assert_ne!(timeout, CHECK_EVERY, "only one check");
+            if !asked {
+                asked = true;
+                set_auto_update(&settings, false).unwrap();
+                return Wake::Asked;
+            }
+            std::thread::sleep(timeout);
+            Wake::Timeout
+        };
+        let trigger = if asked_first {
+            Trigger::Asked
+        } else {
+            Trigger::Automatic
+        };
+        let bytes = good(NEWER);
+        let taken = Checker::new(&hub, wait, github(NEWER, Some(bytes.clone()), &fetched))
+            .check(trigger)
+            .unwrap_err();
+        assert!(asked, "it had to wait for the input");
+        assert!(taken.to_string().contains(NOT_TAKEN_OVER), "{taken:#}");
+        assert_eq!(handed.try_recv().unwrap().build, id(NEWER));
+        assert_eq!(fs::read(dir.path().join("vilicus.exe")).unwrap(), bytes);
+        assert_eq!(*fetched.lock().unwrap(), ["manifest", "archive"]);
+    }
 }

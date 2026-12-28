@@ -4,8 +4,8 @@ use vilicus_client::{
 };
 
 use super::{
-    ToolResult, done, in_project, key, machines, offline, required_text, string, text_arg, tool,
-    unless_paused,
+    ToolResult, done, in_project, key, machines, offline, required_text, session_name_arg, string,
+    text_arg, tool, unless_paused,
 };
 use crate::{Role, Server};
 
@@ -40,10 +40,10 @@ pub(super) fn tools(role: &Role) -> Vec<Value> {
     fields["enabled"] =
         json!({"type":"boolean","description":"Run periodically. Defaults to true when creating."});
     fields["skip_permissions"] = json!({"type":"boolean","description":"Skip permission prompts in sessions this schedule starts (both new-session destinations). For Codex this also disables sandboxing. Defaults to true when creating; omit it when updating to keep the schedule's choice."});
-    fields["target"] = json!({"description":"Defaults to a fresh worker using the project controller's provider, or to the root controller for root schedules. Older helpers send the project default to the project controller. Use new_session to specify a task and provider, or worker to reuse a session.","oneOf":[
+    fields["target"] = json!({"description":"Defaults to a fresh worker using the project controller's provider, or to the root controller for root schedules. Older helpers send the project default to the project controller. Use new_session to choose the sessions' name and provider, or worker to reuse a session.","oneOf":[
         {"type":"object","properties":{"kind":{"const":"controller"}},"required":["kind"],"additionalProperties":false},
         {"type":"object","properties":{"kind":{"const":"worker"},"session":{"type":"string","format":"uuid"}},"required":["kind","session"],"additionalProperties":false},
-        {"type":"object","properties":{"kind":{"const":"new_session"},"task":{"type":"string"},"provider":{"enum":["claude","codex"]}},"required":["kind","task","provider"],"additionalProperties":false}
+        {"type":"object","properties":{"kind":{"const":"new_session"},"name":{"type":"string","description":"What each new session is called"},"task":{"type":"string","deprecated":true,"description":"Old name of `name`"},"provider":{"enum":["claude","codex"]}},"required":["kind","provider"],"additionalProperties":false}
     ]});
     let mut update = fields.clone();
     update["id"] = by_id["id"].clone();
@@ -92,24 +92,25 @@ pub(super) fn tools(role: &Role) -> Vec<Value> {
     ]
 }
 
-/// `worker_project`: a worker's own project (from its running session).
+/// `own_project`: a worker's or a project controller's own project (from its running session).
 pub(super) async fn call(
     server: &Server,
-    worker_project: Option<&str>,
+    own_project: Option<&str>,
     name: &str,
     args: &Value,
 ) -> Result<ToolResult, String> {
     let project = match &server.role {
         Role::Root => text_arg(args, "project")?,
-        Role::Project(own) => {
+        Role::Project(_) => {
+            let own = own_project.ok_or("A running project controller is required")?;
             if text_arg(args, "project")?.is_some_and(|p| key(&p) != key(own)) {
                 return Err("You can only manage your project's schedules".into());
             }
-            Some(own.clone())
+            Some(own.to_owned())
         }
         // A worker manages the root controller's schedules, or its own project controller's.
         Role::Worker => {
-            let own = worker_project.ok_or("A running project worker is required")?;
+            let own = own_project.ok_or("A running project worker is required")?;
             match text_arg(args, "project")? {
                 Some(p) if key(&p) != key(own) => {
                     return Err(
@@ -155,6 +156,9 @@ pub(super) async fn call(
             .map(|s| {
                 let mut item = json!(s);
                 item["status"] = json!(controller.schedule_status.get(&s.id));
+                if let ScheduleTarget::NewSession { task, .. } = &s.target {
+                    item["target"]["name"] = json!(task);
+                }
                 item
             })
             .collect();
@@ -170,7 +174,7 @@ pub(super) async fn call(
     let action = match name {
         "create_schedule" | "update_schedule" => {
             let mut patch: SchedulePatch =
-                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+                serde_json::from_value(with_target_label(args)?).map_err(|e| e.to_string())?;
             let supported = client
                 .lock(m)
                 .supports(vilicus_client::FEATURE_SCHEDULE_PERMISSIONS);
@@ -247,6 +251,20 @@ pub(super) async fn call(
     let request = client.schedule_action(m, project, action);
     done(server.outcome(&client, m, request).await?)?;
     Ok(ToolResult::json(&json!({"id":id})))
+}
+
+/// `args` with the session name of a `new_session` target under `task`, its name in saved
+/// schedules and on the wire.
+fn with_target_label(args: &Value) -> Result<Value, String> {
+    let mut args = args.clone();
+    if args["target"]["kind"] == "new_session" {
+        let name = session_name_arg(&args["target"])?.ok_or("Name the sessions it starts")?;
+        if let Some(target) = args["target"].as_object_mut() {
+            target.remove("name");
+            target.insert("task".into(), json!(name));
+        }
+    }
+    Ok(args)
 }
 
 /// Holds a worker's `patch` of the schedule `id` (`None`: a new one) of the controller `settings`

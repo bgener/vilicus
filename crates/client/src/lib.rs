@@ -42,7 +42,7 @@ pub use vilicus_protocol::{
 };
 pub use vilicus_protocol::{
     ControllerClaim, FEATURE_AUTOMATION_ADVICE, FEATURE_CRON_SCHEDULES,
-    FEATURE_REMOTE_CONTROLLER_OFF, automation, cron, factory,
+    FEATURE_REMOTE_CONTROLLER_OFF, UNNAMED_SESSION, automation, cron, factory, session_name,
 };
 pub use vilicus_secure::NetworkKey;
 pub use vilicus_term::Screen;

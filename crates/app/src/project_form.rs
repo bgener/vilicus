@@ -1,8 +1,8 @@
 //! Projects from the sidebar: the "+ Project" / Edit form, the Remove
-//! confirmation, and the session menu's "Rename task…" and "Move to task…".
+//! confirmation, and the session menu's "Rename session…".
 //!
-//! What goes to which machine is worked out by pure functions (`save_ops`, `remove_ops`,
-//! `rename_ops`). The app sends the requests and hands their answers back through
+//! What goes to which machine is worked out by pure functions (`save_ops`,
+//! `remove_ops`). The app sends the requests and hands their answers back through
 //! `Dialogs::take_answers`, under the machine lock it already takes each frame. The dialogs
 //! draw from the `MachineView` copies and never lock a machine.
 
@@ -15,17 +15,17 @@ use eframe::egui::{
     self, Button, Color32, CursorIcon, Frame, Id, Key, Label, Margin, Modal, Modifiers, RichText,
     Sense, Stroke, StrokeKind, TextEdit, Ui, vec2,
 };
-use vilicus_client::{Client, Outcome, ProjectInfo, RequestId, Uuid};
+use vilicus_client::{Client, Outcome, ProjectInfo, RequestId, SessionInfo, UNNAMED_SESSION, Uuid};
 
 use crate::{
-    controller_form::{self, ControllerRequest, RootDialog, Section},
-    header,
-    sidebar::{ERROR, entered},
+    controller_form::{self, ControllerRequest, Marks, Place, Problem, RootDialog, Section, Tab},
+    dialog, header,
+    sidebar::entered,
     theme::{self, color},
-    tree::{self, MachineView, PALETTE, ProjectNode, Rgb, TaskNode, Tree},
+    tree::{self, MachineView, PALETTE, ProjectNode, Rgb, Tree},
 };
 
-/// Longest project or task name, in characters after trimming (the helper's rule).
+/// Longest project or session name, in characters after trimming (the helper's rule).
 const MAX_NAME: usize = 40;
 /// Why a machine can't take project changes: its helper predates projects.
 pub const OLD_HELPER: &str = "Update the helper to use projects here";
@@ -33,13 +33,10 @@ pub const OLD_HELPER: &str = "Update the helper to use projects here";
 const OFFLINE: &str = "offline";
 /// Why Save sent nothing: no machine that can take the project has a folder.
 const NO_FOLDER: &str = "Fill in a folder on a connected machine";
-const FORM_WIDTH: f32 = 420.0;
 /// Lines kept in a machine's error line when failures pile up.
 const MAX_ERROR_LINES: usize = 4;
-/// Room for the folder fields (about five machines) before they scroll.
-const FOLDERS_HEIGHT: f32 = 340.0;
 
-/// `name` trimmed, if it has 1–40 characters; else why not. `what` is "project" or "task".
+/// `name` trimmed, if it has 1–40 characters; else why not. `what` is "project" or "session".
 pub fn check_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
     let name = name.trim();
     match name.chars().count() {
@@ -88,18 +85,12 @@ pub enum ProjectAction {
 /// What a project session's menu asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionAction {
-    /// Relabel every session of task `task` in the project with key `project` as `to`, on
-    /// every connected machine that knows projects (`rename_ops`).
-    RenameTask {
-        project: String,
-        task: String,
-        to: String,
-    },
-    /// Move session `id` on `machine` to task `task` of its project.
-    MoveTo {
+    /// Name session `id` on `machine`; no other session changes. `name` is
+    /// [`UNNAMED_SESSION`] to show its program's title again.
+    Rename {
         machine: usize,
         id: Uuid,
-        task: String,
+        name: String,
     },
 }
 
@@ -138,6 +129,13 @@ pub struct ProjectForm {
     pub controller: Option<Section>,
     /// Name, description, colour and Load direnv as Edit opened them (`unchanged`).
     opened: Option<(String, String, Rgb, bool)>,
+    /// The folders as Edit opened them (`edited`).
+    opened_folders: Vec<String>,
+    pub tab: Tab,
+    /// Save was refused: its problems show until they are fixed.
+    checked: bool,
+    /// The field to scroll to and focus, once.
+    jump: Option<Place>,
 }
 
 impl ProjectForm {
@@ -165,6 +163,10 @@ impl ProjectForm {
             focus: true,
             controller: None,
             opened: None,
+            opened_folders: Vec::new(),
+            tab: Tab::General,
+            checked: false,
+            jump: None,
         }
     }
 
@@ -192,6 +194,7 @@ impl ProjectForm {
                 form.stored.insert(*m, info.name.clone());
             }
         }
+        form.opened_folders.clone_from(&form.folders);
         form.opened = Some((
             form.name.clone(),
             form.description.clone(),
@@ -263,6 +266,20 @@ impl ProjectForm {
                     && self.color == *color
                     && self.direnv == *direnv
             })
+    }
+
+    /// Whether an Edit form differs from what it opened with (or last saved, for the
+    /// controller): it then says so beside its buttons.
+    fn edited(&self) -> bool {
+        // Machines that joined the list meanwhile have an empty folder.
+        let opened = self.opened_folders.iter().map(String::as_str);
+        let folders = self.folders.iter().zip(opened.chain(std::iter::repeat("")));
+        self.editing.is_some()
+            && (!self.unchanged()
+                || folders
+                    .into_iter()
+                    .any(|(now, then)| now.trim() != then.trim())
+                || (self.controller.as_ref()).is_some_and(|c| c.form != c.initial))
     }
 
     /// The machines that store the project now, in order: `had` for `save_ops`.
@@ -429,31 +446,6 @@ pub fn remove_ops(node: &ProjectNode) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Rename task: every session of `task` on a connected machine that knows projects. Sessions
-/// on other machines keep the old name until renamed again from there.
-pub fn rename_ops(task: &TaskNode, machines: &[MachineView]) -> Vec<(usize, Uuid)> {
-    task.sessions
-        .iter()
-        .filter(|s| {
-            machines
-                .get(s.machine)
-                .is_some_and(|v| disabled_reason(v).is_none())
-        })
-        .map(|s| (s.machine, s.info.id))
-        .collect()
-}
-
-/// The task `task` of the project (or grey group) with key `project`.
-pub fn task_of<'a>(tree: &'a Tree, project: &str, task: &str) -> Option<&'a TaskNode> {
-    tree.projects
-        .iter()
-        .chain(&tree.unknown)
-        .find(|p| p.key == project)?
-        .tasks
-        .iter()
-        .find(|t| t.name == task)
-}
-
 /// Sends `op`; the request to wait for, with its machine.
 pub fn send(client: &Client, op: ProjectOp) -> (usize, RequestId) {
     match op {
@@ -470,13 +462,13 @@ pub fn send(client: &Client, op: ProjectOp) -> (usize, RequestId) {
     }
 }
 
-/// A request nobody waits for (rename, move, remove, or the Save of a form closed while it
+/// A request nobody waits for (rename, remove, or the Save of a form closed while it
 /// waited): its answer is still taken, and a failure shows at its machine.
 #[derive(Clone, Debug)]
 pub struct Background {
     pub machine: usize,
     pub request: RequestId,
-    /// What failed, for the message: e.g. "Couldn't rename task Login bug".
+    /// What failed, for the message: e.g. "Couldn't rename the session".
     pub what: String,
 }
 
@@ -515,14 +507,12 @@ impl Dialogs {
         key: Option<&str>,
         tree: &Tree,
         machines: &[MachineView],
-        scheduler: bool,
+        tab: Tab,
     ) {
         self.open(key, tree, machines.len());
         if let Some(form) = &mut self.form {
             form.load_controller(machines);
-            if let Some(section) = &mut form.controller {
-                section.scheduler_open = scheduler;
-            }
+            form.tab = tab;
         }
     }
 
@@ -674,6 +664,11 @@ impl Dialogs {
                 section.answered(outcome);
             }
         }
+        // Under its folder field: also what "Create folder and save" would create.
+        if form.errors.contains_key(&m) || form.missing.contains_key(&m) {
+            form.tab = Tab::General;
+            form.jump = Some(Place::Folder(m));
+        }
         let saved = form.pending.is_empty()
             && form.errors.is_empty()
             && form.missing.is_empty()
@@ -715,23 +710,17 @@ pub enum FormReply {
 }
 
 fn dim(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(12.0).color(color(theme::TEXT_DIM))
+    RichText::new(text).size(13.0).color(color(theme::TEXT_DIM))
 }
 
-fn error_label(ui: &mut Ui, text: &str) {
-    ui.add(
-        Label::new(
-            RichText::new(crate::privacy::text(ui.ctx(), text))
-                .size(12.0)
-                .color(ERROR),
-        )
-        .wrap(),
-    );
-}
+const FORM: &str = "project form";
 
-/// The project form over the window: name, the palette, Load direnv, and one folder per
-/// machine. A machine that can't take it shows its field disabled with the reason, and each
-/// machine's answer to the last Save under its field. Save checks the form (`save_ops`).
+/// The project form over the window. General: name, colour, description, Load direnv, and one
+/// folder per machine; a machine that can't take it shows its field disabled with the reason,
+/// and each machine's answer to the last Save under its field. Controller and Schedules, while
+/// editing a project with a `Section`. One Save checks and sends all of it (`plan`); refused,
+/// it opens the tab with the problem and marks every tab and field that has one until it is
+/// fixed.
 pub fn show_form(
     ctx: &egui::Context,
     form: &mut ProjectForm,
@@ -753,122 +742,90 @@ pub fn show_form(
     for m in stale {
         form.missing.remove(&m);
     }
+    if let (Some(section), Some(project)) = (&mut form.controller, &form.editing) {
+        section.refresh(project, machines);
+    }
     let waiting = !form.pending.is_empty()
         || form
             .controller
             .as_ref()
             .is_some_and(|c| !c.pending.is_empty());
-    let resp = Modal::new(Id::unique("project form")).show(ctx, |ui| {
-        ui.set_width(FORM_WIDTH);
-        let scheduler = form.controller.as_ref().is_some_and(|s| s.scheduler_open);
+    let mut problems = Vec::new();
+    if form.checked {
+        problems = plan(form, machines).err().unwrap_or_default();
+        form.checked = !problems.is_empty();
+        form.error = Problem::first(&problems, form.tab).map(|p| p.text.clone());
+    }
+    let mut marks = Marks {
+        problems: &problems,
+        jump: form.jump.take(),
+    };
+    let refused = !form.errors.is_empty() || !form.missing.is_empty();
+    let general = marks.in_tab(Tab::General) || refused;
+    let mut tabs = vec![(Tab::General, "General".to_owned(), general)];
+    if let Some(section) = &form.controller {
+        let failed = section.error.is_some();
+        tabs.extend(controller_form::tab_labels(
+            &section.form,
+            machines,
+            &marks,
+            failed,
+        ));
+    }
+    if !tabs.iter().any(|t| t.0 == form.tab) {
+        form.tab = if form.tab == Tab::Schedules && form.controller.is_some() {
+            Tab::Controller
+        } else {
+            Tab::General
+        };
+    }
+    let resp = dialog::modal(ctx, FORM).show(ctx, |ui| {
+        dialog::begin(ui);
         let title = match &form.editing {
-            Some(_) if scheduler && crate::privacy::hidden(ctx) => "Project controller".to_owned(),
-            Some(project) if scheduler => format!("{} controller", project.trim()),
             Some(_) if crate::privacy::hidden(ctx) => "Edit project".to_owned(),
             Some(name) => format!("Edit {}", name.trim()),
             None => "New project".to_owned(),
         };
-        ui.label(RichText::new(title).size(16.0).strong());
-        ui.add_space(10.0);
+        let close = dialog::title(ui, &title, Some(form.color));
+        if tabs.len() > 1 {
+            dialog::tabs(ui, &mut form.tab, &tabs);
+        }
+        ui.add_space(4.0);
         let mut action = None;
         let mut submit = false;
-        if !scheduler {
-            ui.add_enabled_ui(!waiting, |ui| {
-                let hint = form.name_hint(crate::privacy::hidden(ctx));
-                let r = ui.add(
-                    TextEdit::singleline(&mut form.name)
-                        .password(crate::privacy::hidden(ctx))
-                        .id(Id::unique("project form: name"))
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY),
-                );
-                if std::mem::take(&mut form.focus) {
-                    r.request_focus();
+        let shows = (form.tab, form.controller.as_ref().and_then(|s| s.schedule));
+        dialog::body(ui, FORM, shows, tabs.len() > 1, |ui| {
+            let section = form.controller.as_mut().zip(form.editing.as_ref());
+            match section.filter(|_| form.tab != Tab::General) {
+                Some((section, project)) => {
+                    ui.add_enabled_ui(!waiting, |ui| {
+                        (submit, action) = controller_form::section_ui(
+                            ui, section, form.tab, project, machines, waiting, &mut marks,
+                        );
+                    });
                 }
-                submit |= entered(ui, &r);
-                ui.label(dim("Project description"));
-                ui.add(
-                    TextEdit::multiline(&mut form.description)
-                        .password(crate::privacy::hidden(ctx))
-                        .hint_text("Shared context for project sessions")
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for rgb in PALETTE {
-                        swatch(ui, rgb, &mut form.color);
-                    }
-                });
-                ui.add_space(6.0);
-                ui.checkbox(&mut form.direnv, "Load direnv").on_hover_text(
-                    "Sessions start with the environment direnv loads in the project folder",
-                );
-            });
-            ui.add_space(10.0);
-            ui.label(dim("Folder on each machine (empty: not on that machine)"));
-            // Many machines scroll instead of pushing Save off the window.
-            egui::ScrollArea::vertical()
-                .max_height(FOLDERS_HEIGHT)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (m, v) in machines.iter().enumerate() {
-                        ui.push_id(("folder", m), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&v.name).size(13.0));
-                                if v.folder_browser
-                                    && !crate::privacy::hidden(ctx)
-                                    && ui
-                                        .add_enabled(
-                                            !waiting && disabled_reason(v).is_none(),
-                                            Button::new("Browse…"),
-                                        )
-                                        .clicked()
-                                {
-                                    let field = form.folders[m].trim();
-                                    action = Some(FormReply::Browse {
-                                        machine: m,
-                                        path: (!field.is_empty()).then(|| field.to_owned()),
-                                        after: None,
-                                    });
-                                }
-                            });
-                            submit |= folder_field(ui, m, v, form, waiting);
-                        });
-                    }
-                });
-        }
-        if let (Some(section), Some(project)) = (&mut form.controller, &form.editing) {
-            let (enter, reply) =
-                controller_form::section_ui(ui, section, project, machines, waiting);
-            submit |= enter;
-            action = action.or(reply);
-        }
-        if let Some(e) = &form.error {
-            ui.add_space(4.0);
-            error_label(ui, e);
-        }
-        ui.add_space(10.0);
-        let (save, cancel) = ui
-            .horizontal(|ui| {
-                let text = match form.missing.len() {
-                    _ if waiting => "Saving…",
-                    0 => "Save",
-                    1 => "Create folder and save",
-                    _ => "Create folders and save",
-                };
-                let save = ui.add_enabled(!waiting, Button::new(text)).clicked();
-                let close = ui.button("Cancel");
-                let close = if waiting {
-                    close.on_hover_text("Closes the form; the machines may still save it")
-                } else {
-                    close
-                };
-                (save, close.clicked())
-            })
-            .inner;
-        (submit || save, cancel, action)
+                None => (submit, action) = general_tab(ui, form, machines, waiting, &mut marks),
+            }
+        });
+        // A field asked for that isn't there any more; a new schedule's prompt is next frame's.
+        form.jump = marks.jump.filter(|p| p.schedule().is_some());
+        let (save, cancel) = dialog::footer(ui, FORM, |ui| {
+            let refused = form.controller.as_ref().and_then(|s| s.error.as_ref());
+            let own = form.error.as_ref().filter(|_| !marks.at_fields());
+            for e in own.into_iter().chain(refused) {
+                dialog::error(ui, e);
+            }
+            let text = match form.missing.len() {
+                _ if waiting => "Saving…",
+                0 => "Save",
+                1 => "Create folder and save",
+                _ => "Create folders and save",
+            };
+            let note = controller_form::footer_note(&marks, form.edited());
+            let hint = waiting.then_some("Closes the form; the machines may still save it");
+            dialog::save_or_cancel(ui, text, !waiting, note, hint)
+        });
+        (submit || save, cancel || close, action)
     });
     let (submit, cancel, action) = resp.inner;
     // Not on a click outside: that would lose what was typed.
@@ -882,88 +839,228 @@ pub fn show_form(
         return action;
     }
     if submit && !waiting {
-        let controllers = match (&form.controller, &form.editing) {
-            (Some(section), Some(project)) => section.save(form.name.trim(), project, machines),
-            _ => Ok(Vec::new()),
-        };
-        let ops = match save_ops(form, machines, &form.had()) {
-            // Defined only on machines that are offline: nothing of the project itself can be
-            // saved now, but its controller's change can.
-            Err(_)
-                if controllers.as_ref().is_ok_and(|c| !c.is_empty())
-                    && only_offline(form, machines)
-                    && form.unchanged() =>
-            {
-                Ok(Vec::new())
-            }
-            ops => ops,
-        };
-        match ops.and_then(|ops| Ok((ops, controllers?))) {
+        match plan(form, machines) {
             Ok((ops, controllers)) => {
                 form.error = None;
+                form.checked = false;
                 form.errors.clear();
                 if let Some(section) = &mut form.controller {
                     section.error = None;
                 }
                 return Some(FormReply::Save(ops, controllers));
             }
-            Err(e) => form.error = Some(e),
+            Err(problems) => {
+                if let Some(p) = Problem::first(&problems, form.tab) {
+                    form.checked = true;
+                    form.error = Some(p.text.clone());
+                    form.jump = Some(p.place);
+                    form.tab = p.place.tab();
+                    if let (Some(section), Some(id)) = (&mut form.controller, p.place.schedule()) {
+                        section.schedule = Some(id);
+                    }
+                }
+            }
         }
     }
     None
 }
 
+/// What Save sends: the project's changes (`save_ops`) and its controller's (`Section::save`);
+/// else everything that is wrong, and nothing is sent.
+fn plan(
+    form: &ProjectForm,
+    machines: &[MachineView],
+) -> Result<(Vec<ProjectOp>, Vec<ControllerRequest>), Vec<Problem>> {
+    let controllers = match (&form.controller, &form.editing) {
+        (Some(section), Some(project)) => section.save(form.name.trim(), project, machines),
+        _ => Ok(Vec::new()),
+    };
+    let ops = match save_ops(form, machines, &form.had()) {
+        // Defined only on machines that are offline: nothing of the project itself can be
+        // saved now, but its controller's change can.
+        Err(_)
+            if controllers.as_ref().is_ok_and(|c| !c.is_empty())
+                && only_offline(form, machines)
+                && form.unchanged() =>
+        {
+            Ok(Vec::new())
+        }
+        ops => ops,
+    };
+    let mut problems = Vec::new();
+    let ops = ops.unwrap_or_else(|text| {
+        let place = if text == NO_FOLDER {
+            Place::Folders
+        } else if check_name("project", &form.save_name()).is_err() {
+            Place::Name
+        } else {
+            Place::Project
+        };
+        problems.push(Problem::new(place, text));
+        Vec::new()
+    });
+    let controllers = controllers.unwrap_or_else(|more| {
+        problems.extend(more);
+        Vec::new()
+    });
+    if problems.is_empty() {
+        Ok((ops, controllers))
+    } else {
+        Err(problems)
+    }
+}
+
+/// The General tab. Returns whether Enter was pressed in a field, and a Browse… to do.
+fn general_tab(
+    ui: &mut Ui,
+    form: &mut ProjectForm,
+    machines: &[MachineView],
+    waiting: bool,
+    marks: &mut Marks,
+) -> (bool, Option<FormReply>) {
+    let hidden = crate::privacy::hidden(ui.ctx());
+    let (mut submit, mut action) = (false, None);
+    dialog::card(ui, |ui| {
+        ui.add_enabled_ui(!waiting, |ui| {
+            let hint = form.name_hint(hidden);
+            let r = dialog::field(ui, "Name", marks.at(Place::Name), |ui| {
+                ui.add(
+                    dialog::line(TextEdit::singleline(&mut form.name))
+                        .password(hidden)
+                        .id(Id::unique("project form: name"))
+                        .hint_text(hint),
+                )
+            });
+            if std::mem::take(&mut form.focus) {
+                r.request_focus();
+            }
+            marks.reveal(Place::Name, &r);
+            submit |= entered(ui, &r);
+            ui.add_space(4.0);
+            dialog::field(ui, "Colour", None, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for rgb in PALETTE {
+                        swatch(ui, rgb, &mut form.color);
+                    }
+                })
+                .response
+            });
+            ui.add_space(4.0);
+            dialog::field(ui, "Description", None, |ui| {
+                dialog::long_text(ui, "description", 140.0, |ui| {
+                    ui.add(
+                        dialog::multiline(TextEdit::multiline(&mut form.description))
+                            .password(hidden)
+                            .hint_text("Shared context for project sessions")
+                            .desired_rows(3),
+                    )
+                })
+            });
+            ui.add_space(4.0);
+            let detail = "Sessions start with the environment direnv loads in the project folder.";
+            if dialog::toggle(ui, "Load direnv", detail, form.direnv) {
+                form.direnv = !form.direnv;
+            }
+        });
+    });
+    dialog::card(ui, |ui| {
+        ui.label(RichText::new("Folders").size(14.5));
+        dialog::hint(
+            ui,
+            "Where the project is on each machine. Leave a folder empty if it isn't there.",
+        );
+        if let Some(text) = marks.at(Place::Folders) {
+            dialog::error(ui, text);
+        }
+        for (m, v) in machines.iter().enumerate() {
+            ui.add_space(4.0);
+            ui.push_id(("folder", m), |ui| {
+                let (enter, browse) = folder_field(ui, m, v, form, waiting, marks);
+                submit |= enter;
+                if browse {
+                    let field = form.folders[m].trim();
+                    action = Some(FormReply::Browse {
+                        machine: m,
+                        path: (!field.is_empty()).then(|| field.to_owned()),
+                        after: None,
+                    });
+                }
+            });
+        }
+    });
+    (submit, action)
+}
+
 /// Machine `m`'s folder field: its name, the field (disabled with the reason when it can't
-/// take projects), "Saving…" while it answers, and its answer's error. True on Enter.
+/// take projects) with Browse…, "Saving…" while it answers, and its answer's error. Returns
+/// whether Enter was pressed, and Browse… clicked.
 fn folder_field(
     ui: &mut Ui,
     m: usize,
     v: &MachineView,
     form: &mut ProjectForm,
     waiting: bool,
-) -> bool {
+    marks: &mut Marks,
+) -> (bool, bool) {
+    let hidden = crate::privacy::hidden(ui.ctx());
     let reason = disabled_reason(v);
-    let mut submit = false;
-    if let Some(folder) = form.folders.get_mut(m) {
-        let r = ui.add_enabled(
-            reason.is_none() && !waiting,
-            TextEdit::singleline(folder)
-                .password(crate::privacy::hidden(ui.ctx()))
-                .id(ui.scope_id().with("folder"))
-                .hint_text(r"e.g. C:\Work\Project")
-                .desired_width(f32::INFINITY),
-        );
-        submit = entered(ui, &r);
+    let enabled = reason.is_none() && !waiting;
+    let mut browse = false;
+    let folder = &mut form.folders[m];
+    let problem = form.errors.get(&m).map(String::as_str);
+    let r = dialog::field(ui, &v.name, problem, |ui| {
+        ui.horizontal(|ui| {
+            let browses = v.folder_browser && !hidden;
+            let button = if browses { 100.0 } else { 0.0 };
+            let width = (ui.available_width() - button).max(80.0);
+            let r = ui.add_enabled(
+                enabled,
+                dialog::line(TextEdit::singleline(folder))
+                    .password(hidden)
+                    .id(ui.scope_id().with("folder"))
+                    .hint_text(r"e.g. C:\Work\Project")
+                    .desired_width(width),
+            );
+            if browses {
+                let button = dialog::button("Browse…", false).min_size(vec2(88.0, dialog::CONTROL));
+                browse = ui.add_enabled(enabled, button).clicked();
+            }
+            r
+        })
+        .inner
+    });
+    if enabled {
+        marks.reveal(Place::Folders, &r);
     }
+    marks.reveal(Place::Folder(m), &r);
     if let Some(reason) = reason {
         ui.label(dim(reason));
     } else if form.pending.iter().any(|&(pm, _)| pm == m) {
         ui.label(dim("Saving…"));
     } else if let Some(folder) = form.missing.get(&m) {
-        let note = missing_note(folder, &v.name, crate::privacy::hidden(ui.ctx()));
-        ui.label(RichText::new(note).size(12.0).color(color(theme::WARNING)));
+        let note = missing_note(folder, &v.name, hidden);
+        let note = RichText::new(note).size(13.0).color(color(theme::WARNING));
+        ui.add(Label::new(note).wrap());
     }
-    if let Some(e) = form.errors.get(&m) {
-        error_label(ui, e);
-    }
-    submit
+    (entered(ui, &r), browse)
 }
 
 /// One palette colour; a click chooses it.
 fn swatch(ui: &mut Ui, rgb: Rgb, chosen: &mut Rgb) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
-    p.rect_filled(rect.shrink(5.0), 4.0, color(rgb));
+    p.rect_filled(rect.shrink(5.0), 6.0, color(rgb));
     let ring = if *chosen == rgb {
         Some(Stroke::new(2.0, color(theme::TEXT)))
-    } else if resp.hovered() {
+    } else if resp.hovered() || resp.has_focus() {
         Some(Stroke::new(1.0, color(theme::TEXT_DIM)))
     } else {
         None
     };
     if let Some(ring) = ring {
-        p.rect_stroke(rect.shrink(1.0), 6.0, ring, StrokeKind::Inside);
+        p.rect_stroke(rect.shrink(1.0), 9.0, ring, StrokeKind::Inside);
     }
     if resp.clicked() {
         *chosen = rgb;
@@ -1040,24 +1137,13 @@ pub fn show_remove(
     }
 }
 
-/// What the session menu's inline name field is for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LabelTarget {
-    /// "Rename task…": task `task` of the project with key `project`.
-    Rename { project: String, task: String },
-    /// "Move to task…" → "New task…": session `id` on `machine`, in the project with key
-    /// `project`.
-    NewTask {
-        project: String,
-        machine: usize,
-        id: Uuid,
-    },
-}
-
-/// The inline name field the session menu opens.
+/// The inline name field "Rename session…" opens, for one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabelEdit {
-    pub target: LabelTarget,
+    pub machine: usize,
+    pub id: Uuid,
+    /// Its name when the field opened; empty for a session without one.
+    before: String,
     pub text: String,
     /// Why the last submit sent nothing.
     pub error: Option<String>,
@@ -1066,79 +1152,47 @@ pub struct LabelEdit {
 }
 
 impl LabelEdit {
-    /// "Rename task…" of `task` in the project with key `project`; starts with its name.
-    pub fn rename(project: &str, task: &str) -> LabelEdit {
+    /// "Rename session…" of `info` on `machine`; starts with its name.
+    pub fn rename(machine: usize, info: &SessionInfo) -> LabelEdit {
+        let name = info.name().unwrap_or_default();
         LabelEdit {
-            target: LabelTarget::Rename {
-                project: project.to_owned(),
-                task: task.to_owned(),
-            },
-            text: task.to_owned(),
+            machine,
+            id: info.id,
+            before: name.to_owned(),
+            text: name.to_owned(),
             error: None,
             focus: true,
         }
     }
 
-    /// "New task…" for session `id` on `machine`, in the project with key `project`.
-    pub fn new_task(project: &str, machine: usize, id: Uuid) -> LabelEdit {
-        LabelEdit {
-            target: LabelTarget::NewTask {
-                project: project.to_owned(),
-                machine,
-                id,
-            },
-            text: String::new(),
-            error: None,
-            focus: true,
-        }
-    }
-
-    /// Whether this renames `task` of the project with key `project`.
-    pub fn renames(&self, project: &str, task: &str) -> bool {
-        matches!(&self.target, LabelTarget::Rename { project: p, task: t } if p == project && t == task)
-    }
-
-    /// Whether this moves session `id` on `machine`.
-    pub fn moves(&self, machine: usize, id: Uuid) -> bool {
-        matches!(self.target, LabelTarget::NewTask { machine: m, id: i, .. } if m == machine && i == id)
+    /// Whether this renames session `id` on `machine`.
+    pub fn renames(&self, machine: usize, id: Uuid) -> bool {
+        (self.machine, self.id) == (machine, id)
     }
 
     /// What submitting the text asks for (`None`: nothing changes), or why it can't.
     pub fn submit(&self) -> Result<Option<SessionAction>, String> {
-        let name = check_name("task", &self.text)?;
-        Ok(match &self.target {
-            LabelTarget::Rename { project, task } => {
-                (name != task).then(|| SessionAction::RenameTask {
-                    project: project.clone(),
-                    task: task.clone(),
-                    to: name.to_owned(),
-                })
+        let name = match self.text.trim() {
+            "" => "",
+            name => check_name("session", name)?,
+        };
+        Ok((name != self.before).then(|| SessionAction::Rename {
+            machine: self.machine,
+            id: self.id,
+            name: match name {
+                "" => UNNAMED_SESSION,
+                name => name,
             }
-            LabelTarget::NewTask { machine, id, .. } => Some(SessionAction::MoveTo {
-                machine: *machine,
-                id: *id,
-                task: name.to_owned(),
-            }),
-        })
+            .to_owned(),
+        }))
     }
 
-    /// Whether what it edits is still in the tree (another app may have renamed or moved it).
+    /// Whether its session is still in the tree.
     pub fn is_in(&self, tree: &Tree) -> bool {
-        match &self.target {
-            LabelTarget::Rename { project, task } => task_of(tree, project, task).is_some(),
-            LabelTarget::NewTask {
-                project,
-                machine,
-                id,
-            } => tree
-                .projects
-                .iter()
-                .chain(&tree.unknown)
-                .filter(|p| p.key == *project)
-                .flat_map(|p| &p.tasks)
-                .flat_map(|t| &t.sessions)
-                .any(|s| s.machine == *machine && s.info.id == *id),
-        }
+        (tree.projects.iter().chain(&tree.unknown))
+            .flat_map(|p| &p.sessions)
+            .chain(&tree.other)
+            .any(|s| self.renames(s.machine, s.info.id))
     }
 }
 
@@ -1150,13 +1204,9 @@ pub enum LabelReply {
     Close(Option<SessionAction>),
 }
 
-/// The inline name field, `indent` from the left: the name, Rename (or Move) and Cancel, and
+/// The inline name field, `indent` from the left: the name, Rename and Cancel, and
 /// why the name can't be used.
 pub fn label_field(ui: &mut Ui, edit: &mut LabelEdit, indent: i8) -> LabelReply {
-    let (hint, verb) = match edit.target {
-        LabelTarget::Rename { .. } => ("Task name", "Rename"),
-        LabelTarget::NewTask { .. } => ("New task name", "Move"),
-    };
     let (mut submit, mut cancel) = (false, false);
     Frame::new()
         .fill(color(theme::ITEM_HOVER))
@@ -1170,11 +1220,11 @@ pub fn label_field(ui: &mut Ui, edit: &mut LabelEdit, indent: i8) -> LabelReply 
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             // From what it edits, so it stays the same whatever is drawn around it.
-            let id = Id::unique(("label field", &edit.target));
+            let id = Id::unique(("label field", edit.machine, edit.id));
             let r = crate::privacy::edit(ui, &mut edit.text, |value| {
                 TextEdit::singleline(value)
                     .id(id)
-                    .hint_text(hint)
+                    .hint_text("Session name (empty: its title)")
                     .desired_width(f32::INFINITY)
             });
             if std::mem::take(&mut edit.focus) {
@@ -1183,11 +1233,11 @@ pub fn label_field(ui: &mut Ui, edit: &mut LabelEdit, indent: i8) -> LabelReply 
             submit |= entered(ui, &r);
             cancel |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
             ui.horizontal(|ui| {
-                submit |= ui.button(verb).clicked();
+                submit |= ui.button("Rename").clicked();
                 cancel |= ui.button("Cancel").clicked();
             });
             if let Some(e) = &edit.error {
-                error_label(ui, e);
+                dialog::error(ui, e);
             }
         });
     if cancel {
@@ -1211,7 +1261,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::tree::{MachineView, ProjectNode, SessionRef, TaskNode, Tree};
+    use crate::tree::{MachineView, ProjectNode, SessionRef, Tree};
 
     fn machine(name: &str, online: bool, feature: bool) -> MachineView {
         MachineView {
@@ -1271,7 +1321,7 @@ mod tests {
             name: name.into(),
             color: Some([64, 196, 190]),
             defined_on,
-            tasks: Vec::new(),
+            sessions: Vec::new(),
         }
     }
 
@@ -1669,33 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn rename_ops_cover_every_featured_online_session_of_the_task() {
-        let machines = [
-            machine("a", true, true),
-            machine("offline", false, true),
-            machine("old helper", true, false),
-            machine("d", true, true),
-        ];
-        let task = TaskNode {
-            name: "Login bug".into(),
-            sessions: vec![
-                session(0, 1),
-                session(1, 2),
-                session(0, 3),
-                session(2, 4),
-                session(3, 5),
-                // A machine the list no longer has.
-                session(7, 6),
-            ],
-        };
-        let id = Uuid::from_u128;
-        assert_eq!(
-            rename_ops(&task, &machines),
-            [(0, id(1)), (0, id(3)), (3, id(5))]
-        );
-    }
-
-    #[test]
     fn remove_ops_one_per_defining_machine() {
         let acme = node(
             "Acme",
@@ -1946,10 +1969,10 @@ mod tests {
     }
 
     #[test]
-    fn rename_move_and_remove_failures_show_at_the_machine() {
+    fn rename_and_remove_failures_show_at_the_machine() {
         let mut d = Dialogs::default();
-        d.track(1, 5, "Couldn't rename task Login bug".into());
-        d.track(1, 6, "Couldn't rename task Login bug".into());
+        d.track(1, 5, "Couldn't rename the session".into());
+        d.track(1, 6, "Couldn't rename the session".into());
         let mut error = None;
         // Another machine's answers are not these.
         let mut outcomes = HashMap::from([(5, Outcome::Done)]);
@@ -1965,16 +1988,16 @@ mod tests {
         assert!(d.background.is_empty());
         assert_eq!(
             error.as_deref(),
-            Some("Couldn't rename task Login bug: Studio is offline")
+            Some("Couldn't rename the session: Studio is offline")
         );
     }
 
     #[test]
     fn failures_in_one_frame_are_all_shown_at_the_machine() {
         let mut d = Dialogs::default();
-        // Two sessions of a renamed task on one machine, and a removal there.
-        d.track(1, 5, "Couldn't rename task Login bug".into());
-        d.track(1, 6, "Couldn't rename task Login bug".into());
+        // Two renamed sessions of one machine, and a removal there.
+        d.track(1, 5, "Couldn't rename the session".into());
+        d.track(1, 6, "Couldn't rename the session".into());
         d.track(1, 7, "Couldn't remove project Acme".into());
         // What the machine showed already stays.
         let mut error = Some("Couldn't connect: timed out".to_owned());
@@ -1989,8 +2012,8 @@ mod tests {
             error.as_deref(),
             Some(
                 "Couldn't connect: timed out\n\
-                 Couldn't rename task Login bug: unknown session 1\n\
-                 Couldn't rename task Login bug: unknown session 2\n\
+                 Couldn't rename the session: unknown session 1\n\
+                 Couldn't rename the session: unknown session 2\n\
                  Couldn't remove project Acme: No project named Acme"
             )
         );
@@ -2080,63 +2103,54 @@ mod tests {
         );
     }
 
-    fn tree_with_task() -> Tree {
-        let mut acme = node("Acme", vec![(0, pinfo("Acme", r"C:\A"))]);
-        acme.tasks = vec![TaskNode {
-            name: "Login bug".into(),
-            sessions: vec![session(0, 1), session(1, 2)],
-        }];
-        Tree {
-            projects: vec![acme],
-            ..Tree::default()
+    #[test]
+    fn a_rename_checks_the_name_and_asks_for_that_session_only() {
+        let s = session(1, 2);
+        let mut edit = LabelEdit::rename(s.machine, &s.info);
+        assert_eq!(edit.text, "Login bug");
+        assert_eq!(edit.submit(), Ok(None), "unchanged: nothing to send");
+        let renamed = |name: &str| {
+            Ok(Some(SessionAction::Rename {
+                machine: 1,
+                id: Uuid::from_u128(2),
+                name: name.into(),
+            }))
+        };
+        edit.text = " Sign-in bug ".into();
+        assert_eq!(edit.submit(), renamed("Sign-in bug"));
+        edit.text = "  ".into();
+        assert_eq!(edit.submit(), renamed("."), "back to its title");
+        edit.text = "x".repeat(41);
+        assert_eq!(
+            edit.submit(),
+            Err("A session name has at most 40 characters".into())
+        );
+
+        // Without a name the field starts empty, and stays without one.
+        for unnamed in [None, Some(".".to_owned())] {
+            let mut s = session(1, 2);
+            s.info.task = unnamed;
+            let edit = LabelEdit::rename(s.machine, &s.info);
+            assert_eq!(edit.text, "");
+            assert_eq!(edit.submit(), Ok(None));
         }
     }
 
     #[test]
-    fn label_edits_check_the_name_and_ask_for_the_change() {
-        let mut edit = LabelEdit::rename("acme", "Login bug");
-        assert_eq!(edit.text, "Login bug");
-        assert_eq!(edit.submit(), Ok(None), "unchanged: nothing to send");
-        edit.text = " Sign-in bug ".into();
-        assert_eq!(
-            edit.submit(),
-            Ok(Some(SessionAction::RenameTask {
-                project: "acme".into(),
-                task: "Login bug".into(),
-                to: "Sign-in bug".into(),
-            }))
-        );
-        edit.text = "  ".into();
-        assert_eq!(edit.submit(), Err("Name the task".into()));
-
-        let mut edit = LabelEdit::new_task("acme", 1, Uuid::from_u128(2));
-        assert_eq!(edit.text, "");
-        edit.text = "x".repeat(41);
-        assert_eq!(
-            edit.submit(),
-            Err("A task name has at most 40 characters".into())
-        );
-        edit.text = "Invoices".into();
-        assert_eq!(
-            edit.submit(),
-            Ok(Some(SessionAction::MoveTo {
-                machine: 1,
-                id: Uuid::from_u128(2),
-                task: "Invoices".into(),
-            }))
-        );
-    }
-
-    #[test]
-    fn label_edits_end_when_their_target_leaves_the_tree() {
-        let tree = tree_with_task();
-        assert!(LabelEdit::rename("acme", "Login bug").is_in(&tree));
-        assert!(!LabelEdit::rename("acme", "Other").is_in(&tree));
-        assert!(!LabelEdit::rename("globex", "Login bug").is_in(&tree));
-        assert!(LabelEdit::new_task("acme", 1, Uuid::from_u128(2)).is_in(&tree));
-        assert!(!LabelEdit::new_task("acme", 0, Uuid::from_u128(2)).is_in(&tree));
-        assert!(task_of(&tree, "acme", "Login bug").is_some());
-        assert!(task_of(&tree, "acme", "x").is_none());
+    fn a_rename_ends_when_its_session_leaves_the_tree() {
+        let mut acme = node("Acme", vec![(0, pinfo("Acme", r"C:\A"))]);
+        acme.sessions = vec![session(0, 1), session(1, 2)];
+        let tree = Tree {
+            projects: vec![acme],
+            other: vec![session(0, 3)],
+            ..Tree::default()
+        };
+        let open = |machine, id| LabelEdit::rename(machine, &session(machine, id).info);
+        assert!(open(0, 1).is_in(&tree));
+        assert!(open(1, 2).is_in(&tree));
+        assert!(open(0, 3).is_in(&tree), "the root controller's");
+        assert!(!open(0, 2).is_in(&tree), "another machine's");
+        assert!(!open(0, 4).is_in(&tree));
     }
 
     /// Runs `draw` in headless frames with `events`; the last frame's shapes.
@@ -2275,16 +2289,25 @@ mod tests {
             replies.extend(show_form(ctx, &mut form, &machines));
         });
         assert!(replies.is_empty());
-        for text in [
-            "New project",
-            "Load direnv",
-            "offline",
-            "Update the helper to use projects here",
-            "Remote PC",
-            "Save",
-        ] {
+        for text in ["New project", "Load direnv", "offline", "Remote PC", "Save"] {
             assert!(find_text(&shapes, text).is_some(), "{text} is drawn");
         }
+        // The last machine is below what fits: the body scrolls to it.
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            source: egui::MouseWheelSource::Unknown,
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let at = egui::Event::PointerMoved(egui::pos2(450.0, 560.0));
+        let mut events = vec![vec![at], vec![wheel]];
+        events.resize(40, Vec::new());
+        let scrolled = frames(&ctx, events, |ctx| {
+            replies.extend(show_form(ctx, &mut form, &machines));
+        });
+        let why = "Update the helper to use projects here";
+        assert!(find_text(&scrolled, why).is_some());
 
         // Save without a folder: the form says why and asks nothing.
         let save = find_text(&shapes, "Save").unwrap();
@@ -2347,10 +2370,17 @@ mod tests {
         let mut form = ProjectForm::edit(&acme, 1);
         form.load_controller(&machines);
         let mut replies = Vec::new();
+        form.tab = Tab::Controller;
         let shapes = frames(&ctx, vec![vec![], vec![]], |ctx| {
             replies.extend(show_form(ctx, &mut form, &machines));
         });
-        for text in ["Controller", "On", "Instructions", "Summary now"] {
+        for text in [
+            "General",
+            "Controller",
+            "Run the controller",
+            "Instructions",
+            "Summary now",
+        ] {
             assert!(find_text(&shapes, text).is_some(), "{text} is drawn");
         }
         // Untouched, Save sends no controller settings.
@@ -2439,6 +2469,7 @@ mod tests {
         assert_eq!(form.controller.as_ref().unwrap().form.machine, 1);
         // Only the colour changes.
         form.color = PALETTE[5];
+        form.tab = Tab::Controller;
         let mut replies = Vec::new();
         let shapes = frames(&ctx, vec![vec![], vec![]], |ctx| {
             replies.extend(show_form(ctx, &mut form, &machines));
@@ -2532,6 +2563,351 @@ mod tests {
             form.error.as_deref(),
             Some("Fill in a folder on a connected machine")
         );
+    }
+
+    /// Acme on "Remote PC", whose controller has these schedules.
+    fn with_schedules(prompts: &[&str]) -> (Vec<MachineView>, ProjectForm) {
+        let mut desk = listing(machine("Remote PC", true, true), &["Acme"]);
+        desk.controllers_feature = true;
+        desk.scheduler = true;
+        desk.direct_project_schedules = true;
+        let schedules = (prompts.iter().enumerate())
+            .map(|(i, prompt)| vilicus_client::PromptSchedule {
+                id: Uuid::from_u128(i as u128 + 1),
+                enabled: true,
+                minutes: 30,
+                target: vilicus_client::ScheduleTarget::Controller,
+                prompt: (*prompt).into(),
+                skip_permissions: None,
+                cron: None,
+            })
+            .collect();
+        desk.controllers = vec![vilicus_client::ControllerInfo {
+            settings: vilicus_client::ControllerSettings {
+                project: Some("Acme".into()),
+                on: true,
+                folder: None,
+                instructions: "Staging: yes".into(),
+                codex_skip_permissions: false,
+                provider: Default::default(),
+                schedules: Some(schedules),
+                summary_time: "09:00".into(),
+            },
+            rev: 5,
+            session: None,
+            gave_up: false,
+            missed_summary: false,
+            factory: None,
+            schedule_status: Default::default(),
+            last_summary: None,
+        }];
+        let machines = vec![desk];
+        let acme = node("Acme", vec![(0, pinfo("Acme", r"C:\A"))]);
+        let mut form = ProjectForm::edit(&acme, 1);
+        form.load_controller(&machines);
+        (machines, form)
+    }
+
+    /// The form in a window of `size` points at `scale` pixels per point, after `events` and
+    /// until it is still: every text drawn, where it is and what of it can be seen.
+    struct Window {
+        ctx: egui::Context,
+        size: egui::Vec2,
+        scale: f32,
+    }
+
+    impl Window {
+        fn new(width: f32, height: f32, scale: f32) -> Window {
+            Window {
+                ctx: egui::Context::default(),
+                size: egui::vec2(width, height),
+                scale,
+            }
+        }
+
+        fn draw(
+            &self,
+            form: &mut ProjectForm,
+            machines: &[MachineView],
+            events: Vec<Vec<egui::Event>>,
+        ) -> (Vec<FormReply>, Vec<egui::epaint::ClippedShape>) {
+            let (mut replies, mut shapes) = (Vec::new(), Vec::new());
+            for events in events.into_iter().chain(vec![Vec::new(); 3]) {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                    events,
+                    ..Default::default()
+                };
+                let id = raw.viewport_id;
+                raw.viewports.get_mut(&id).unwrap().native_pixels_per_point = Some(self.scale);
+                let mut out = self.ctx.run_ui(raw, |ui| {
+                    replies.extend(show_form(ui.ctx(), form, machines));
+                });
+                shapes = std::mem::take(&mut out.shapes);
+                out.drop_without_applying_deltas();
+            }
+            (replies, shapes)
+        }
+
+        fn click(
+            &self,
+            form: &mut ProjectForm,
+            machines: &[MachineView],
+            text: &str,
+        ) -> (Vec<FormReply>, Vec<egui::epaint::ClippedShape>) {
+            let (_, shapes) = self.draw(form, machines, vec![]);
+            let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text} is drawn"));
+            self.draw(form, machines, click_at(at.center()))
+        }
+    }
+
+    #[test]
+    fn long_prompts_never_push_the_buttons_out_of_the_window() {
+        let lines = "Review the open pull requests.\n".repeat(400);
+        let unbroken = "x".repeat(15_000);
+        let (machines, form) = with_schedules(&[&lines, &unbroken]);
+        for (width, height, scale) in [
+            (1280.0, 800.0, 1.0),
+            (853.0, 533.0, 1.5),
+            (640.0, 400.0, 2.0),
+            (420.0, 340.0, 1.0),
+        ] {
+            let window = Window::new(width, height, scale);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, window.size);
+            let mut views = vec![(Tab::General, None), (Tab::Controller, None)];
+            for schedule in [None, Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2))] {
+                views.push((Tab::Schedules, schedule));
+            }
+            let mut save_at = None;
+            for (tab, schedule) in views {
+                let mut form = form.clone();
+                form.tab = tab;
+                form.description.clone_from(&lines);
+                let section = form.controller.as_mut().unwrap();
+                section.schedule = schedule;
+                section.form.instructions.clone_from(&unbroken);
+                let (_, shapes) = window.draw(&mut form, &machines, vec![]);
+                let what = format!("{tab:?} {schedule:?} at {width}x{height}");
+                for text in [
+                    "Edit Acme",
+                    "×",
+                    "General",
+                    "Controller",
+                    "Schedules (2)",
+                    "Save",
+                    "Cancel",
+                ] {
+                    let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text}: {what}"));
+                    assert!(screen.contains_rect(at), "{text} at {at:?}: {what}");
+                }
+                // The dialog keeps its size, so nothing jumps from tab to tab.
+                let save = find_text(&shapes, "Save").unwrap().center();
+                assert_eq!(*save_at.get_or_insert(save), save, "{what}");
+                // Nothing in the body is drawn over the buttons, or past the sides.
+                for shape in &shapes {
+                    let egui::Shape::Text(t) = &shape.shape else {
+                        continue;
+                    };
+                    let seen = t.visual_bounding_rect().intersect(shape.clip_rect);
+                    let long = t.galley.job.text.len() > 1_000;
+                    assert!(
+                        !long || !seen.is_positive() || seen.bottom() < save.y - 10.0,
+                        "{seen:?}: {what}"
+                    );
+                    assert!(
+                        !long || t.visual_bounding_rect().right() <= width,
+                        "wraps: {what}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Two schedules' prompts are drawn at the same place: neither the scroll position nor what
+    /// Ctrl+Z brings back may go from one to the other.
+    #[test]
+    fn each_schedules_prompt_keeps_its_own_scrolling_and_undo() {
+        let first = "Review the open pull requests.\n".repeat(100);
+        let second = "Read the overnight logs.\n".repeat(100);
+        let (machines, mut form) = with_schedules(&[&first, &second]);
+        let window = Window::new(900.0, 700.0, 1.0);
+        form.tab = Tab::Schedules;
+        let open = |form: &mut ProjectForm, n: u128, events| {
+            form.controller.as_mut().unwrap().schedule = Some(Uuid::from_u128(n));
+            window.draw(form, &machines, vec![]);
+            window.draw(form, &machines, events).1
+        };
+        let prompt = |form: &ProjectForm, n: usize| {
+            let schedules = &form.controller.as_ref().unwrap().form.schedules;
+            schedules.as_ref().unwrap()[n - 1].prompt.clone()
+        };
+
+        let top = find_text(&open(&mut form, 1, vec![]), &first)
+            .unwrap()
+            .top();
+        let over = egui::pos2(window.size.x / 2.0, top + 40.0);
+        let mut wheel = vec![vec![egui::Event::PointerMoved(over)]];
+        wheel.push(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            source: egui::MouseWheelSource::Unknown,
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        wheel.extend(vec![Vec::new(); 30]);
+        let scrolled = find_text(&open(&mut form, 1, wheel), &first).unwrap().top();
+        assert!(scrolled < top - 100.0, "scrolled: {top} to {scrolled}");
+        let other = find_text(&open(&mut form, 2, vec![]), &second).unwrap();
+        assert_eq!(other.top(), top, "the second starts at its top");
+        let back = find_text(&open(&mut form, 1, vec![]), &first).unwrap();
+        assert_eq!(back.top(), scrolled, "the first is where it was");
+
+        let mut edit = click_at(over);
+        edit.push(vec![egui::Event::Text("!".into())]);
+        open(&mut form, 1, edit);
+        assert_ne!(prompt(&form, 1), first, "typed into the first");
+        let mut undo = click_at(over);
+        undo.push(vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        open(&mut form, 2, undo);
+        assert_eq!(prompt(&form, 2), second, "nothing of the first came back");
+    }
+
+    #[test]
+    fn one_save_takes_the_edits_of_every_tab() {
+        let (machines, mut form) = with_schedules(&["Check PRs", "Inspect logs"]);
+        let window = Window::new(900.0, 700.0, 1.0);
+        let typed = |text: &str| vec![vec![egui::Event::Text(text.into())]];
+        // General: the name has the keyboard.
+        window.draw(&mut form, &machines, vec![]);
+        window.draw(&mut form, &machines, typed(" Ltd"));
+        assert_eq!(form.name, "Acme Ltd");
+        window.click(&mut form, &machines, "Controller");
+        window.click(&mut form, &machines, "Staging: yes");
+        window.draw(&mut form, &machines, typed("!"));
+        // Schedules: the list, one of them, back, and the other.
+        let (_, shapes) = window.click(&mut form, &machines, "Schedules (2)");
+        assert!(find_text(&shapes, "Check PRs").is_some());
+        assert!(find_text(&shapes, "Every 30 min · New session").is_some());
+        window.click(&mut form, &machines, "Check PRs");
+        window.click(&mut form, &machines, "Check PRs");
+        window.draw(&mut form, &machines, typed("!"));
+        window.click(&mut form, &machines, "‹ All schedules");
+        window.click(&mut form, &machines, "Inspect logs");
+        window.click(&mut form, &machines, "Inspect logs");
+        window.draw(&mut form, &machines, typed("!"));
+        let (_, shapes) = window.click(&mut form, &machines, "General");
+        assert!(find_text(&shapes, "Unsaved changes").is_some());
+        assert_eq!(form.name, "Acme Ltd", "kept");
+        let (replies, _) = window.click(&mut form, &machines, "Save");
+        let [FormReply::Save(ops, controllers)] = replies.as_slice() else {
+            panic!("{replies:?}")
+        };
+        let [
+            ProjectOp::Set {
+                project,
+                previous_name,
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            panic!("{ops:?}")
+        };
+        assert_eq!(project.name, "Acme Ltd");
+        assert_eq!(previous_name.as_deref(), Some("Acme"));
+        let [ControllerRequest::Set(0, settings)] = controllers.as_slice() else {
+            panic!("{controllers:?}")
+        };
+        assert_eq!(settings.instructions.replace('!', ""), "Staging: yes");
+        assert!(settings.instructions.contains('!'));
+        let prompts = settings.schedules.as_ref().unwrap().iter();
+        assert_eq!(prompts.filter(|s| s.prompt.contains('!')).count(), 2);
+    }
+
+    #[test]
+    fn a_refused_save_opens_the_field_and_marks_it_until_it_is_fixed() {
+        let (machines, mut form) = with_schedules(&["Check PRs", " "]);
+        let window = Window::new(900.0, 700.0, 1.0);
+        form.controller.as_mut().unwrap().form.summary_time = "9".into();
+        let empty = "Enter a scheduled prompt of up to 16 KiB";
+        // From General, the first problem's tab opens, with the schedule it is about.
+        let (replies, shapes) = window.click(&mut form, &machines, "Save");
+        assert!(replies.is_empty(), "{replies:?}");
+        assert_eq!(form.tab, Tab::Schedules);
+        let section = form.controller.as_ref().unwrap();
+        assert_eq!(section.schedule, Some(Uuid::from_u128(2)));
+        assert!(find_text(&shapes, empty).is_some());
+        assert!(find_text(&shapes, "Fix the marked fields to save").is_some());
+        // Its prompt has the keyboard. Fixed, its mark goes; the other problem stays marked.
+        let events = vec![vec![egui::Event::Text("Inspect logs".into())]];
+        let (_, shapes) = window.draw(&mut form, &machines, events);
+        let section = form.controller.as_ref().unwrap();
+        let prompt = &section.form.schedules.as_ref().unwrap()[1].prompt;
+        assert_eq!(prompt.trim(), "Inspect logs");
+        assert!(find_text(&shapes, empty).is_none());
+        let time = "Summary time must look like 09:00";
+        assert_eq!(form.error.as_deref(), Some(time));
+        let (_, shapes) = window.click(&mut form, &machines, "Controller");
+        assert!(find_text(&shapes, time).is_some());
+        form.controller.as_mut().unwrap().form.summary_time = "09:30".into();
+        let (_, shapes) = window.draw(&mut form, &machines, vec![]);
+        assert_eq!(form.error, None);
+        assert!(find_text(&shapes, "Unsaved changes").is_some());
+        let (replies, _) = window.click(&mut form, &machines, "Save");
+        assert!(matches!(replies.as_slice(), [FormReply::Save(..)]));
+    }
+
+    #[test]
+    fn a_missing_folder_brings_its_note_into_view() {
+        let (mut machines, mut form) = with_schedules(&["Check PRs"]);
+        // The last of many machines: far below what fits.
+        machines.extend((0..12).map(|i| machine(&format!("Machine {i}"), true, true)));
+        machines.push(machine("Studio", true, true));
+        let last = machines.len() - 1;
+        form.tab = Tab::Schedules;
+        form.folders.resize(machines.len(), String::new());
+        form.folders[last] = r"C:\New".into();
+        form.pending = vec![(last, 7)];
+        let mut dialogs = Dialogs {
+            form: Some(form),
+            ..Default::default()
+        };
+        let mut outcomes = HashMap::from([(7, Outcome::FolderMissing(r"C:\New".into()))]);
+        dialogs.take_answers(last, &mut outcomes, &mut None);
+        let form = dialogs.form.as_mut().unwrap();
+        let window = Window::new(900.0, 700.0, 1.0);
+        let (_, shapes) = window.draw(form, &machines, vec![Vec::new(); 60]);
+        let note = r"C:\New doesn't exist on Studio: it will be created";
+        let note = find_text(&shapes, note).expect("the note");
+        let save = find_text(&shapes, "Create folder and save").unwrap();
+        assert!(note.bottom() < save.top(), "above the buttons");
+    }
+
+    #[test]
+    fn an_agents_schedule_changes_arrive_whichever_tab_shows() {
+        let (mut machines, mut form) = with_schedules(&["Check PRs"]);
+        let window = Window::new(900.0, 700.0, 1.0);
+        window.draw(&mut form, &machines, vec![]);
+        let schedules = &mut machines[0].controllers[0].settings.schedules;
+        schedules.as_mut().unwrap()[0].minutes = 45;
+        let (_, shapes) = window.draw(&mut form, &machines, vec![]);
+        let section = form.controller.as_ref().unwrap();
+        assert_eq!(section.form.schedules.as_ref().unwrap()[0].minutes, 45);
+        assert!(
+            find_text(&shapes, "Unsaved changes").is_none(),
+            "not the user's"
+        );
+        // Removed while it is open in the editor: the list shows again.
+        form.tab = Tab::Schedules;
+        form.controller.as_mut().unwrap().schedule = Some(Uuid::from_u128(1));
+        machines[0].controllers[0].settings.schedules = Some(vec![]);
+        let (_, shapes) = window.draw(&mut form, &machines, vec![]);
+        assert!(find_text(&shapes, "No scheduled prompts").is_some());
     }
 
     #[test]

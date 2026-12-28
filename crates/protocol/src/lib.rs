@@ -216,7 +216,25 @@ pub struct SessionInfo {
     pub codex: Option<ClaudeInfo>,
 }
 
+/// The label of a session without a name. Every build takes it where a label is required, so
+/// it is also how a name is cleared.
+pub const UNNAMED_SESSION: &str = ".";
+
+/// The session name that a `task` label holds. Sessions belong straight to a project; the
+/// label keeps the name it has on the wire and in saved files, which other builds read.
+pub fn session_name(label: Option<&str>) -> Option<&str> {
+    label
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != UNNAMED_SESSION)
+}
+
 impl SessionInfo {
+    /// The name of a session of a project (or of the root controller): its `task` label, unless
+    /// it has none ([`session_name`]).
+    pub fn name(&self) -> Option<&str> {
+        session_name(self.task.as_deref())
+    }
+
     pub fn managed(&self) -> Option<&ClaudeInfo> {
         self.claude.as_ref().or(self.codex.as_ref())
     }
@@ -717,7 +735,7 @@ impl PromptSchedule {
                 Err("Choose a worker session for the schedule".into())
             }
             ScheduleTarget::NewSession { task, .. } if task.trim().is_empty() => {
-                Err("Enter a task name for the scheduled session".into())
+                Err("Enter a name for the scheduled sessions".into())
             }
             _ => Ok(()),
         }

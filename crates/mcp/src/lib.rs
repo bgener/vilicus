@@ -259,11 +259,11 @@ fn on_line(
             let mut result = rpc::initialized(&params);
             result["instructions"] = json!(match &server.role {
                 Role::Worker =>
-                    "Use read_diagnostics for hook or status problems. Use get_project for shared project context. Use start_session to delegate a task, list_sessions and read_session to follow your direct children, send to prompt them, and tell_controller to coordinate with the project controller.",
+                    "Use read_diagnostics for hook or status problems. Use get_project for shared project context. Use start_session to delegate a task, list_sessions and read_session to follow your direct children, send to prompt them, rename_session to name yourself or a child, and tell_controller to coordinate with the project controller.",
                 Role::Project(_) =>
-                    "Use read_diagnostics on the affected worker and on yourself for missing status or reports. Use get_project for the project description. Use list_sessions, start_session and send to coordinate project workers. Use list_schedules and create_schedule for persistent recurring prompts, set_task_repeat for worker repeats and tell_root to reach the root controller.",
+                    "Use read_diagnostics on the affected worker and on yourself for missing status or reports. Use get_project for the project description. Use list_sessions, start_session, send and rename_session to coordinate project workers and rename_project to rename the project. Use list_schedules and create_schedule for persistent recurring prompts, set_task_repeat for worker repeats and tell_root to reach the root controller.",
                 Role::Root =>
-                    "Use read_machine_logs to investigate slow or failed actions on a machine and read_diagnostics for session status or controller reporting problems. Route confirmed Vilicus defects to the project containing its source for a tested fix. Use list_projects for project descriptions. Use list_schedules, create_schedule, update_schedule, delete_schedule and run_schedule on your own controller or specify a project. Coordinate each project's work through tell_controller.",
+                    "Use read_machine_logs to investigate slow or failed actions on a machine and read_diagnostics for session status or controller reporting problems. Route confirmed Vilicus defects to the project containing its source for a tested fix. Use list_projects for project descriptions and rename_project or rename_session to rename a project or a session. Use list_schedules, create_schedule, update_schedule, delete_schedule and run_schedule on your own controller or specify a project. Coordinate each project's work through tell_controller.",
             });
             say(rpc::answer(&id, result));
         }
@@ -374,7 +374,8 @@ fn reporter_trace(dir: Option<&Path>, own: Uuid, stage: &'static str) {
     }
 }
 
-/// Reports to the controller of `project`, whose own session is `own` (on this computer), until
+/// Reports to the controller of `project` (its name at the start; the session's label has the
+/// current one), whose own session is `own` (on this computer), until
 /// the server is gone. After each change the client sees, what changed for the project's
 /// workers gathers ([`Watch::look`]; the first complete view is the baseline). The first new
 /// report opens a [`reports::GATHER`] window; when it closes, what gathered goes to machine 0
@@ -384,7 +385,7 @@ fn reporter_trace(dir: Option<&Path>, own: Uuid, stage: &'static str) {
 async fn keep_reporting(
     server: Weak<Server>,
     wake: Arc<Notify>,
-    project: String,
+    mut project: String,
     own: Uuid,
     trace: Option<PathBuf>,
 ) {
@@ -402,14 +403,13 @@ async fn keep_reporting(
             let client = server.sync();
             let gate = {
                 let local = client.lock(0);
-                controller_gate(
-                    gate_of(&local),
-                    local
-                        .sessions
-                        .iter()
-                        .find(|s| s.id == own)
-                        .map(|s| tools::project_controller(s, &project)),
-                )
+                let own = local.sessions.iter().find(|s| s.id == own);
+                let controlled = own.map(tools::controlled_project);
+                // The project may be renamed while its controller runs.
+                if let Some(Some(name)) = controlled {
+                    name.clone_into(&mut project);
+                }
+                controller_gate(gate_of(&local), controlled.map(|p| p.is_some()))
             };
             let now = Instant::now();
             if gate == Gate::WrongRole {
