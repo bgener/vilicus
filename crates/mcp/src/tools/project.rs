@@ -109,6 +109,7 @@ pub(super) fn tools() -> Vec<Value> {
             &["id", "minutes"],
         ),
         super::rename_session_tool("Any session of your project, yours included."),
+        super::rename_project_tool("your project", json!({}), &["name"]),
         tool(
             "end_session",
             "Ends one of your project's sessions.",
@@ -172,6 +173,12 @@ pub(super) async fn call(
         "send" => send(server, p, args).await,
         "set_task_repeat" => set_task_repeat(server, p, args).await,
         "rename_session" => rename_session(server, Some(p), args).await,
+        "rename_project" => {
+            if text_arg(args, "project")?.is_some_and(|other| !in_project(Some(&other), p)) {
+                return Err("You can only rename your own project".into());
+            }
+            super::rename_project(server, p, args).await
+        }
         "end_session" => end_session(server, p, args).await,
         "post" => post(server, Some(p), args, None).await,
         "read_feed" => read_feed(server, Some(p), args).await,

@@ -360,6 +360,46 @@ impl Feed {
             .max()
     }
 
+    /// Project `from` (a key) is called `to` now, at `now`: its entries go with it, so that its
+    /// open notes are found and its next summary starts where the last one ended. Saved, then
+    /// announced.
+    pub fn rename_project(&self, from: &str, to: &str, now: u64) {
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return;
+        }
+        let follow = |project: &mut String| {
+            let changes = key(project) == from && project != to;
+            if changes {
+                to.clone_into(project);
+            }
+            changes
+        };
+        let mut moved = Vec::new();
+        for Stored { entry, .. } in &mut state.entries {
+            let mut changes = entry.project.as_mut().is_some_and(follow);
+            if let FeedAuthor::Controller { project } = &mut entry.author {
+                changes |= follow(project);
+            }
+            if changes {
+                moved.push(entry.clone());
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        state.save();
+        let open = moved
+            .iter()
+            .any(|e| e.needs_you == Some(NeedsYouState::Open));
+        for entry in moved {
+            let _ = self.changes.send(entry);
+        }
+        if open {
+            self.open_changed(&mut state, now);
+        }
+    }
+
     /// Every entry, oldest first.
     pub fn entries(&self) -> Vec<FeedEntry> {
         let state = lock(&self.state);
@@ -938,6 +978,40 @@ mod tests {
         assert!(feed.claim(Uuid::new_v4()).is_err());
         let done = feed.post(new(FeedKind::Done, "Merged"), None, NOW).unwrap();
         assert_eq!(feed.claim(done.id).err(), not_waiting);
+    }
+
+    #[test]
+    fn a_renamed_projects_entries_go_with_it() {
+        let (feed, _) = Feed::load(None, 0);
+        let post = |project: &str, kind, at| {
+            let entry = NewEntry {
+                project: Some(project.into()),
+                author: FeedAuthor::Controller {
+                    project: project.into(),
+                },
+                ..new(kind, "Text")
+            };
+            feed.post(entry, None, at).unwrap().id
+        };
+        let summary = post("Acme", FeedKind::Summary, 5);
+        let open = post("ACME", FeedKind::NeedsYou, 6);
+        post("Beta", FeedKind::Done, 7);
+        let mut changes = feed.watch();
+        feed.rename_project("acme", "Globex", 8);
+        let of: Vec<_> = (feed.entries().into_iter())
+            .map(|e| (e.project.unwrap(), e.author))
+            .collect();
+        let named = |p: &str| {
+            let project = p.to_owned();
+            (p.to_owned(), FeedAuthor::Controller { project })
+        };
+        assert_eq!(of, [named("Globex"), named("Globex"), named("Beta")]);
+        assert_eq!(feed.last_summary("Globex"), Some(5));
+        assert_eq!(feed.last_summary("Acme"), None);
+        assert_eq!(feed.open_notes().1[0].project.as_deref(), Some("Globex"));
+        assert_eq!(changes.try_recv().unwrap().id, summary);
+        assert_eq!(changes.try_recv().unwrap().id, open);
+        assert!(changes.try_recv().is_err());
     }
 
     #[test]

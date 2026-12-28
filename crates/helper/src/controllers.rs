@@ -62,7 +62,9 @@ mod supervisor;
 pub(crate) use allowances::{Allowances, allow};
 pub use supervisor::ControllerTiming;
 pub(crate) use supervisor::{WELCOME, codex_context, worker_mcp_args};
-pub(crate) use supervisor::{controller_task, spawn_supervisor, summary_now};
+pub(crate) use supervisor::{
+    controller_task, rename_prompts, renamed_note, spawn_supervisor, summary_now,
+};
 
 /// The most characters of the user's instructions for one controller.
 const INSTRUCTIONS_MAX: usize = 20_000;
@@ -70,8 +72,6 @@ const INSTRUCTIONS_MAX: usize = 20_000;
 const MAX_CLAIMS: usize = 1000;
 /// The highest rev taken from another member: what the file can hold.
 const MAX_REV: u64 = i64::MAX as u64;
-/// Why a project whose controller is on here isn't renamed.
-const RENAME_REFUSED: &str = "Turn its controller off first";
 /// A project controller's summary time when the file doesn't say.
 const SUMMARY_TIME: &str = "09:00";
 
@@ -231,6 +231,16 @@ struct Setting {
     /// That day's summary couldn't be asked for: its controller wasn't running. Until a summary
     /// is posted, or that day is over.
     missed_summary: bool,
+}
+
+/// A project whose controller is on here got a new name ([`Controllers::rename`]): its key before
+/// and since, and the setting's rev before and since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Renamed {
+    from: String,
+    to: String,
+    before: u64,
+    rev: u64,
 }
 
 enum Setup<'a> {
@@ -403,6 +413,9 @@ struct State {
     pause_pending: bool,
     /// How many times they went from running to paused here (memory only): numbers each pause.
     pause_gen: u64,
+    /// The renames of projects whose controller is on here, oldest first, until the supervisor
+    /// takes them (`take_renames`): what it remembers of a controller goes by the key.
+    renames: Vec<Renamed>,
 }
 
 impl State {
@@ -463,6 +476,7 @@ impl Controllers {
             sessions: HashMap::new(),
             pause_pending: false,
             pause_gen: 0,
+            renames: Vec::new(),
         };
         let controllers = Controllers {
             state: Mutex::new(state),
@@ -896,29 +910,65 @@ impl Controllers {
 
     /// Whether project `previous` (a key) may be called `name` from now on, as far as its
     /// controller goes (see [`Controllers::rename`]).
-    pub fn check_rename(&self, previous: &str, name: &str) -> Result<(), String> {
-        lock(&self.state).renamed(previous, name).map(drop)
+    pub fn check_rename(&self, previous: &str, name: &str, me: Uuid) -> Result<(), String> {
+        lock(&self.state).renamed(previous, name, me).map(drop)
     }
 
-    /// Project `previous` (a key) is called `name` from now on: what is kept about its
-    /// controller goes with it (settings, schedules, suggestions). Refused while the controller
-    /// is on, unless only the case changes: its claim and session go by the key. Settings kept
+    /// Project `previous` (a key) is called `name` from now on, at `now`: what is kept about its
+    /// controller goes with it (settings, schedules, suggestions, its session). Settings kept
     /// under the new name (of a project removed here) take the old one in exchange, so none are
-    /// lost; refused if they are on. No claim changes: a setting that is off claims nothing, and
-    /// the claims under the old name are still true of it on the other machines. Saved, then
-    /// announced; an error if it can't be saved (nothing changes then). The name the settings
-    /// had, for undoing it; `None` if nothing changed.
-    pub fn rename(&self, previous: &str, name: &str, me: Uuid) -> Result<Option<String>, String> {
+    /// lost; refused if they are on.
+    ///
+    /// A setting that is on stays on: this machine (`me`) claims the controller under the new
+    /// name, and turns its own claim under the old one off, both later than any claim known.
+    /// Refused while a controller of the new name is on on another machine: the later claim
+    /// would turn that one off. A setting that is off claims nothing, and the claims under the
+    /// old name are still true of it on the other machines. A change of case only keeps the key,
+    /// and so the claim.
+    ///
+    /// Saved, then announced; an error if it can't be saved (nothing changes then). The name the
+    /// settings had, for undoing it; `None` if nothing changed.
+    pub fn rename(
+        &self,
+        previous: &str,
+        name: &str,
+        me: Uuid,
+        now: u64,
+    ) -> Result<Option<String>, String> {
         let mut state = lock(&self.state);
         if state.writable(me)? {
             self.bump();
         }
-        let Some((settings, before)) = state.renamed(previous, name)? else {
+        let Some((mut settings, before)) = state.renamed(previous, name, me)? else {
             return Ok(None);
         };
-        state.save_as(&settings, &state.sharing)?;
-        state.settings = settings;
         let (old, new) = (Some(previous.to_owned()), Some(key(name)));
+        let mut sharing = state.sharing.clone();
+        let mut renames = state.renames.clone();
+        if old != new
+            && let Some(setting) = settings
+                .iter_mut()
+                .find(|s| s.settings.on && s.key() == new)
+        {
+            let claimed = |k: &Option<String>| sharing.claim(k.as_deref()).map_or(0, |c| c.rev);
+            let last = setting.rev.max(claimed(&old)).max(claimed(&new));
+            let was = std::mem::replace(&mut setting.rev, now.max(last.saturating_add(1)));
+            sharing.take(&setting.claim(me));
+            sharing.take(&ControllerClaim {
+                project: old.clone(),
+                machine: me,
+                on: false,
+                rev: setting.rev,
+            });
+            renames.push(Renamed {
+                from: previous.to_owned(),
+                to: key(name),
+                before: was,
+                rev: setting.rev,
+            });
+        }
+        state.save_as(&settings, &sharing)?;
+        (state.settings, state.sharing, state.renames) = (settings, sharing, renames);
         if old != new {
             let (a, b) = (state.sessions.remove(&old), state.sessions.remove(&new));
             state.sessions.extend(a.map(|id| (new, id)));
@@ -926,6 +976,11 @@ impl Controllers {
         }
         self.bump();
         Ok(Some(before))
+    }
+
+    /// The renames since the last call, for the supervisor.
+    fn take_renames(&self) -> Vec<Renamed> {
+        std::mem::take(&mut lock(&self.state).renames)
     }
 
     /// Drops the claims of other machines (this machine, `me`, left its network: they are of
@@ -964,6 +1019,7 @@ impl State {
         &self,
         previous: &str,
         name: &str,
+        me: Uuid,
     ) -> Result<Option<(Vec<Setting>, String)>, String> {
         let Some(at) = self.find(Some(previous)) else {
             return Ok(None);
@@ -976,12 +1032,18 @@ impl State {
         let mut settings = self.settings.clone();
         if new != previous {
             let other = self.find(Some(&new));
-            if [Some(at), other]
-                .into_iter()
-                .flatten()
-                .any(|i| settings[i].settings.on)
-            {
-                return Err(RENAME_REFUSED.into());
+            if other.is_some_and(|i| settings[i].settings.on) {
+                return Err(format!(
+                    "The controller of {name} is on; turn it off first or choose another name"
+                ));
+            }
+            let elsewhere =
+                (self.sharing.claim(Some(&new))).is_some_and(|c| c.on && c.machine != me);
+            if settings[at].settings.on && elsewhere {
+                return Err(format!(
+                    "The controller of {name} is on on another computer; turn it off first or \
+                     choose another name"
+                ));
             }
             if let Some(other) = other {
                 settings[other].settings.project = Some(before.clone());
@@ -1697,10 +1759,89 @@ mod tests {
         let before = acme_off(dir.path(), &[left]);
         let hub = hub_with_projects(dir.path(), &[]);
         let refused = hub.set_project(project("Globex", dir.path()), Some("Acme".into()));
-        assert_eq!(refused, Err(RENAME_REFUSED.into()));
+        assert_eq!(
+            refused,
+            Err("The controller of Globex is on; turn it off first or choose another name".into())
+        );
         assert_eq!(hub.projects()[0].name, "Acme");
         let after = read(&dir.path().join("controllers.toml")).unwrap();
         assert_eq!(after.settings, before.settings);
+    }
+
+    #[test]
+    fn a_controller_that_is_on_is_claimed_under_its_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("controllers.toml");
+        let (store, _) = Controllers::load(Some(file.clone()));
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let session = Uuid::from_u128(3);
+        store
+            .set(
+                acme(true, "Watch"),
+                Some("Acme".into()),
+                "desk",
+                me,
+                100,
+                None,
+            )
+            .unwrap();
+        store.set_session(Some("acme"), Some(session));
+        // Another machine's controller has the name.
+        let theirs = Sharing {
+            claims: vec![claim(Some("globex"), other, true, 500)],
+            ..Sharing::default()
+        };
+        assert!(store.merge(&theirs, me));
+        let before = read(&file).unwrap();
+        assert_eq!(
+            store.rename("acme", "Globex", me, 200),
+            Err(
+                "The controller of Globex is on on another computer; turn it off first or \
+                 choose another name"
+                    .into()
+            )
+        );
+        let after = read(&file).unwrap();
+        assert_eq!(after.settings, before.settings);
+        assert_eq!(after.sharing, before.sharing);
+        // Off there, the name is free; the claims are later than any known.
+        let theirs = Sharing {
+            claims: vec![claim(Some("globex"), other, false, 501)],
+            ..Sharing::default()
+        };
+        assert!(store.merge(&theirs, me));
+        assert_eq!(
+            store.rename("acme", "Globex", me, 200),
+            Ok(Some("Acme".into()))
+        );
+        let after = read(&file).unwrap();
+        assert_eq!(
+            after.sharing.claims,
+            [
+                claim(Some("acme"), me, false, 502),
+                claim(Some("globex"), me, true, 502),
+            ]
+        );
+        assert_eq!(after.settings.len(), 1);
+        assert!(after.settings[0].settings.on);
+        assert_eq!(store.list()[0].session, Some(session));
+        assert_eq!(
+            store.take_renames(),
+            [Renamed {
+                from: "acme".into(),
+                to: "globex".into(),
+                before: 100,
+                rev: 502,
+            }]
+        );
+        // Another member that hears of it turns nothing on or off.
+        let (theirs, _) = Controllers::load(None);
+        assert!(theirs.merge(&store.sharing(), other));
+        assert!(theirs.list().is_empty());
+        // By case only: the same key, claim and rev.
+        store.rename("globex", "GLOBEX", me, 900).unwrap();
+        assert_eq!(store.sharing(), after.sharing);
+        assert!(store.take_renames().is_empty());
     }
 
     #[cfg(windows)]

@@ -94,9 +94,14 @@ A project controller's `start_session` tool defaults to skipping permission prom
 - A controller is restarted when it dies and gives up after 3 restarts in 10 minutes (the
   project's row says `gave up`). You can rename a controller's session; it stays the
   controller, and the name stays when it is restarted. No other session can be called `Controller`
-  or `Root controller`. A
-  project whose controller is on can't be renamed: turn the controller off first. Its
-  instructions, schedules and suggestions then go with the new name.
+  or `Root controller`.
+- A project can be renamed while its controller runs, in **Edit project** or by an agent. The
+  controller keeps its session and conversation and is told the new name. Its instructions,
+  schedules, permissions, suggestions, feed entries and today's limits go with it.
+  - The new name is refused if it belongs to a project whose controller is on.
+  - A controller started by an older Vilicus can't follow a new name: turn it off and on again
+    first. A computer with an older Vilicus refuses while its controller is on.
+  - A computer that is offline keeps the old name: rename the project there once it's back.
 
 Workers started with an assignment by a controller, scheduler, or parent worker close automatically
 after the final reply. Their turns remain available through `read_session`. A worker with queued
@@ -161,12 +166,17 @@ Keep recurring assignments in the controller's instructions field.
 
 | Session | What it can do through Vilicus MCP |
 | --- | --- |
-| Root controller | Read project descriptions with `list_projects`, coordinate across projects with `tell_controller`, and rename any project's sessions with `rename_session`. |
-| Project controller | Read its project with `get_project`, start and prompt workers, rename the project's sessions, schedule repeats, and report to the root. |
+| Root controller | Read project descriptions with `list_projects`, coordinate across projects with `tell_controller`, rename any project with `rename_project`, and any project's sessions with `rename_session`. |
+| Project controller | Read its project with `get_project`, start and prompt workers, rename the project (`rename_project`) and its sessions, schedule repeats, and report to the root. |
 | Project worker | Read its project with `get_project`, start local child workers, list or read its direct children, send them follow-up prompts, rename them, message its project controller, and manage the root controller's and its own project controller's schedules (`list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule`). |
 
 Every one of them can rename its own session with `rename_session`: ask an agent to “call this session
 Release notes”. Agents rename by session id, so sessions that share a name aren't mixed up.
+
+`rename_project` renames a project on every connected computer that has it, starting with the one
+its controller runs on. If that one refuses, nothing changes. The answer lists the computers where
+it was renamed, where it failed and which are offline. Workers don't have it, and it is refused
+while the controllers are paused.
 
 For example, ask a worker to "Read the project description, start a child to review the failing
 tests, then read its findings." Each child gets its own worker identity. Child starts use the

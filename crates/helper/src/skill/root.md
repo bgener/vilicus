@@ -10,6 +10,7 @@ first; this is how to pick a tool.
 | --- | --- |
 | See the projects, their machines and controllers | `list_projects` |
 | Add a project on a machine | `create_project` |
+| Rename a project, also while its controller runs | `rename_project` |
 | See every controller's settings and state | `controllers` |
 | Get work done in a project | `tell_controller` |
 | See sessions, of one project or all | `list_sessions` |

@@ -109,6 +109,7 @@ fn the_exe_answers_over_stdio_and_writes_no_helper_toml() {
             "send",
             "set_task_repeat",
             "rename_session",
+            "rename_project",
             "end_session",
             "post",
             "read_feed",
