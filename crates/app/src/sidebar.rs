@@ -221,6 +221,16 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
+    /// Whether a form is open or something typed isn't sent yet: a restart would lose it.
+    pub fn has_draft(&self) -> bool {
+        self.session_form.open.is_some()
+            || self.shell_forms.iter().any(|f| f.open)
+            || self.label_edit.is_some()
+            || self.rename.is_some()
+            || self.confirm_reset
+            || !self.join_address.trim().is_empty()
+    }
+
     /// Whether the "Rename session…" field is open for session `id` on `machine`.
     fn renames(&self, machine: usize, id: Uuid) -> bool {
         (self.label_edit.as_ref()).is_some_and(|e| e.renames(machine, id))
@@ -4028,6 +4038,44 @@ mod tests {
         assert!(!state.computers_collapsed);
         assert!(find_text(&shapes, "Office").is_some());
         assert!(find_text(&shapes, "Laptop").is_some());
+    }
+
+    #[test]
+    fn an_open_form_or_typed_text_is_a_draft() {
+        assert!(!SidebarState::default().has_draft());
+        let mut task = SidebarState::default();
+        task.open_session_form("acme", "Acme", 0);
+        assert!(task.has_draft());
+        task.close_session_form();
+        assert!(!task.has_draft());
+        // A closed "+ Shell" form keeps its texts across a restart; an open one would close.
+        for open in [false, true] {
+            let state = SidebarState {
+                shell_forms: vec![ShellForm {
+                    open,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(state.has_draft(), open);
+        }
+        for (join_address, draft) in [(" ", false), ("10.0.0.5", true)] {
+            let state = SidebarState {
+                join_address: join_address.into(),
+                ..Default::default()
+            };
+            assert_eq!(state.has_draft(), draft);
+        }
+        let rename = SidebarState {
+            rename: Some(RenameForm::new(0, Uuid::nil(), "Laptop")),
+            ..Default::default()
+        };
+        assert!(rename.has_draft());
+        let reset = SidebarState {
+            confirm_reset: true,
+            ..Default::default()
+        };
+        assert!(reset.has_draft());
     }
 
     #[test]

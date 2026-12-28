@@ -66,6 +66,11 @@ impl Downloads {
         });
     }
 
+    /// Whether a card is still up: a transfer runs, or its result waits to be seen.
+    pub fn is_open(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     pub fn client_reset(&mut self) {
         for job in &mut self.jobs {
             if job.transfer.as_ref().is_some_and(|t| {

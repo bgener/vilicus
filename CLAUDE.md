@@ -50,7 +50,7 @@ Codex workers and controllers share the managed-session records, hook pipe, spoo
 | `release` (`vilicus-release`, lib plus the publisher's bin `vilicus-release`) | signed release manifests (`vilicus-release.json`): the format, Ed25519 signing and verification, the publisher keys compiled in from `publisher-keys.txt`, `testing` keys for tests; the bin makes keys, signs a build's files and verifies a manifest (never shipped); UI-free |
 | `mcp` (`vilicus-mcp`) | `vilicus mcp --project <name> \| --root`, the controllers' stdio MCP server, dispatched first in `main.rs`: `rpc` (JSON-RPC), `tools` (`project` and `root`: tools split by role), `reports` (a controller's report loop: what its workers did, typed into it through this computer's background part); logs in as a window of this computer; UI-free |
 | `client` (`vilicus-client`) | UI-free connection manager: one task per machine, auth (token, or the network key over `secure`, or relayed over this computer's background part: `connection`), reconnect with backoff, re-attach, a `Screen` per attached session, the network state and requests; `machines` (`MachineList`: this computer, the members, the extras; shared by the window and `vilicus mcp`) |
-| `app` (`vilicus`) | egui app: `config` (machines.toml: the extra machines; `local_machine` is machine 0, from helper.toml; the machine list is `app::desired_machines`: this computer, the network's members, the extras; an extra whose address a member is known at, or whose last-seen id is a member's, is that member and not listed), `tree` (the merged project → session `Tree` and `MachineView` copies, the colour `PALETTE`; pure), `sidebar` (the tree, the new-session form, machines section, and the folded rail), `project_form` (the "+ Project" form, Remove question, the "Rename session…" field), `autofit` (resizes the shown session once local grid changes settle), `header` (title, colour stripe, size and status), `terminal` pane (draws the screen, keys, wheel, select and copy, Ctrl+click links and files), `path_copy` (Ctrl+Shift+click on a file: copies its full path, looked up by the session's machine, and shows it), `theme`, `app` (layout, persistence) |
+| `app` (`vilicus`) | egui app: `config` (machines.toml: the extra machines; `local_machine` is machine 0, from helper.toml; the machine list is `app::desired_machines`: this computer, the network's members, the extras; an extra whose address a member is known at, or whose last-seen id is a member's, is that member and not listed), `tree` (the merged project → session `Tree` and `MachineView` copies, the colour `PALETTE`; pure), `sidebar` (the tree, the new-session form, machines section, and the folded rail), `project_form` (the "+ Project" form, Remove question, the "Rename session…" field), `autofit` (resizes the shown session once local grid changes settle), `header` (title, colour stripe, size and status), `idle_restart` (when an unused window restarts itself into a newer build, and how the new one opens), `terminal` pane (draws the screen, keys, wheel, select and copy, Ctrl+click links and files), `path_copy` (Ctrl+Shift+click on a file: copies its full path, looked up by the session's machine, and shows it), `theme`, `app` (layout, persistence) |
 
 The app persists through eframe (`%APPDATA%\vilicus\data\app.ron`): window geometry, the
 selected session (`"selected"`: machine name + session id, applied once the machine lists it)
@@ -243,7 +243,8 @@ release build of the app takes ~1 min (ARM64 native).
   id>`), raises `Up` again and exits 0. Such a build gets no trial: the watcher only follows its
   own child. If the old part never ended, the rollback doesn't record the build as failed.
 - **Signed updates** ([signed updates](docs/signed-updates.md)):
-  - Each Windows helper checks the latest stable GitHub Release at startup and every six hours.
+  - Each Windows helper checks the latest stable GitHub Release at startup and every
+    minute (`update::CHECK_EVERY`).
     It verifies the manifest against `crates/release/publisher-keys.txt` before downloading the
     Windows ZIP for its architecture. It checks the file size, hash, stamp and PE machine.
     With no keys or build ID it skips checks. Neither side advertises the legacy `update`
@@ -254,6 +255,24 @@ release build of the app takes ~1 min (ARM64 native).
     of the raw key), the `ed25519:` key text and the file name.
   - **Tests:** use `vilicus_release::testing` keys and set `UpdateConfig.keys`, never the publisher's.
   - **Tools:** `vilicus-release` (keygen/sign/verify) is a separate, never-shipped binary.
+- **Automatic updates** (`auto_update` in `helper.toml`, per computer, on when missing):
+  - One worker (`update::Checker`) does the checks, the download and the wait for a quiet moment,
+    so nothing overlaps and a waiting build isn't fetched again. A build that fails to download or
+    install is left alone for 1, 3, 7, … up to 60 timed checks: a check a minute must not fetch
+    the ZIP every minute.
+  - The switch is read again for every decision, up to the moment of the install. An unreadable
+    `helper.toml` counts as off. `Signal::CheckUpdates` (Install update) works with it off, and
+    makes an update that already waits one somebody asked for.
+  - **The window restarts itself** (`app/src/idle_restart.rs`, `App::restart_when_idle`, in
+    `logic()`). Anything new in the window that a restart would lose belongs in `App::in_use`.
+    eframe hands a minimized window its old events again on every tick, so `IdleRestart` counts
+    only new ones.
+  - The old window tells the new one how to open in `VILICUS_RESTART` (words; unknown ones are
+    ignored, as the new window is a newer build). It is in `child_env`, so no child gets it.
+  - Showing a maximized window raises it over the active one even without activating it, so it is
+    placed behind the active window again after the first frame.
+  - eframe saves size 0 and position -32000 for a minimized window on Windows;
+    `minimized::SavedPlace` puts the last good place back.
 - **The watcher runs from the last-good exe:** after an install the old exe is renamed to
   `vilicus-old-<time>.exe` and the watcher runs from that image (found through a handle held
   since start-up, not the file now at the exe's name: a rebuild may have replaced it). It never

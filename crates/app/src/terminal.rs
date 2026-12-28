@@ -63,6 +63,13 @@ pub fn input_sent(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp::<Option<Selection>>(selection_id(), None));
 }
 
+/// Whether text is selected in the pane.
+pub fn has_selection(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Option<Selection>>(selection_id()))
+        .flatten()
+        .is_some()
+}
+
 /// How things were when the frame began (see [`before_frame`]).
 #[derive(Clone, Copy, Default)]
 struct Before {
@@ -1367,6 +1374,7 @@ mod tests {
         for events in [vec![insert(), Event::Copy], vec![insert()]] {
             assert_eq!(run(&mut screen, events), (vec![], "hello".to_owned()));
             assert!(selection(&ctx).is_some(), "the selection stays");
+            assert!(has_selection(&ctx));
         }
         // Ctrl+C is still the program's.
         assert_eq!(

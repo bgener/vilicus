@@ -11,6 +11,7 @@ mod external_terminal;
 mod factory;
 mod feed_view;
 mod header;
+mod idle_restart;
 mod minimized;
 mod onboarding;
 mod path_copy;
@@ -35,6 +36,7 @@ use std::{
     },
 };
 
+use idle_restart::Reopen;
 use vilicus_helper::{
     autostart, config as helper_config, icon, instance,
     signal::{self, Signal},
@@ -131,6 +133,8 @@ struct Launch {
     notes: Vec<String>,
     first_launch: bool,
     launcher: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    /// How the window before this one was, when it restarted itself.
+    reopen: Reopen,
 }
 
 /// Finish token creation and logon migration before either side reads the
@@ -154,7 +158,7 @@ fn prepare_background() -> Launch {
             return Launch {
                 notes,
                 first_launch,
-                launcher: None,
+                ..Default::default()
             };
         }
     };
@@ -190,14 +194,15 @@ fn prepare_background() -> Launch {
         notes,
         first_launch,
         launcher,
+        reopen: Reopen::default(),
     }
 }
 
 /// What `run_window` does once the window has closed.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterClose {
-    /// Restart pressed: start this exe (after letting go of the window lock).
-    Restart(PathBuf),
+    /// Restart, pressed or automatic: start this exe (after letting go of the window lock).
+    Restart(PathBuf, Reopen),
     /// Tell the background part the window closed (it shows its "still running" notice).
     RaiseClosed,
     /// The tray's Quit closed the window: nothing to tell, nothing to start.
@@ -205,10 +210,10 @@ enum AfterClose {
 }
 
 /// A Quit wins over a Restart, so quitting never opens a window.
-fn after_close(quitting: bool, restart: Option<PathBuf>) -> AfterClose {
+fn after_close(quitting: bool, restart: Option<(PathBuf, Reopen)>) -> AfterClose {
     match (quitting, restart) {
         (true, _) => AfterClose::Nothing,
-        (false, Some(exe)) => AfterClose::Restart(exe),
+        (false, Some((exe, reopen))) => AfterClose::Restart(exe, reopen),
         (false, None) => AfterClose::RaiseClosed,
     }
 }
@@ -221,12 +226,15 @@ fn after_failed_restart() -> AfterClose {
 }
 
 /// Starts `exe` with no arguments (a window), detached from this process like the tray's
-/// "Open Vilicus".
-fn start_window(exe: &Path) -> std::io::Result<()> {
+/// "Open Vilicus", to open as `reopen` says.
+fn start_window(exe: &Path, reopen: Reopen) -> std::io::Result<()> {
     let mut cmd = Command::new(exe);
     // Not Claude Code's session markers nor this part's own settings, and no inherited pipe.
     for name in vilicus_helper::child_env::private_vars() {
         cmd.env_remove(name);
+    }
+    if reopen != Reopen::default() {
+        cmd.env(idle_restart::ENV, reopen.to_env());
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -284,17 +292,28 @@ fn run_window() -> eframe::Result<()> {
     // Capture the original name before an update can replace the running image.
     #[cfg(target_os = "macos")]
     let _ = app::installed_path();
-    let launch = prepare_background();
+    let mut launch = prepare_background();
+    launch.reopen = std::env::var(idle_restart::ENV)
+        .map(|value| Reopen::from_env(&value))
+        .unwrap_or_default();
     let quitting = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(Mutex::new(None));
     let result = open_window(launch, quitting.clone(), restart.clone());
     let target = restart.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut next = after_close(quitting.load(Ordering::SeqCst), target);
-    if let AfterClose::Restart(exe) = &next {
+    if let AfterClose::Restart(exe, reopen) = &next {
         // Let go of the window lock first: otherwise the new window finds this one and
         // only asks it to show itself.
         drop(guard.take());
-        if start_window(exe).is_err() {
+        // This window is gone already, so don't give up at the first try: the file may be held
+        // for a moment, by a virus scanner for one.
+        let started = (0..5).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            start_window(exe, *reopen).is_ok()
+        });
+        if !started {
             next = after_failed_restart();
         }
     }
@@ -307,8 +326,9 @@ fn run_window() -> eframe::Result<()> {
 fn open_window(
     launch: Launch,
     quitting: Arc<AtomicBool>,
-    restart: Arc<Mutex<Option<PathBuf>>>,
+    restart: Arc<Mutex<Option<(PathBuf, Reopen)>>>,
 ) -> eframe::Result<()> {
+    let takes_focus = !(launch.reopen.background || launch.reopen.minimized);
     let _logs = vilicus_helper::action_log::init();
     let options = eframe::NativeOptions {
         persistence_path: vilicus_helper::onboarding_test::directory()
@@ -316,11 +336,20 @@ fn open_window(
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(window_title())
             .with_inner_size([1280.0, 800.0])
+            .with_active(takes_focus)
             .with_icon(eframe::egui::IconData {
                 rgba: icon::rgba(64),
                 width: 64,
                 height: 64,
             }),
+        // Otherwise macOS brings the whole application forward at its start.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: (!takes_focus).then(|| -> eframe::EventLoopBuilderHook {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            Box::new(|builder| {
+                builder.with_activate_ignoring_other_apps(false);
+            })
+        }),
         ..Default::default()
     };
     eframe::run_native(
@@ -347,7 +376,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        AfterClose, OsString, Startup, after_close, after_failed_restart, is_cli, is_mcp, startup,
+        AfterClose, OsString, Reopen, Startup, after_close, after_failed_restart, is_cli, is_mcp,
+        startup,
     };
 
     #[test]
@@ -384,13 +414,17 @@ mod tests {
     #[test]
     fn after_close_restarts_only_when_asked_and_never_after_a_quit() {
         let exe = PathBuf::from(r"C:\x\vilicus.exe");
+        let reopen = Reopen {
+            minimized: true,
+            ..Default::default()
+        };
         assert_eq!(
-            after_close(false, Some(exe.clone())),
-            AfterClose::Restart(exe.clone())
+            after_close(false, Some((exe.clone(), reopen))),
+            AfterClose::Restart(exe.clone(), reopen)
         );
         assert_eq!(after_close(false, None), AfterClose::RaiseClosed);
         assert_eq!(after_close(true, None), AfterClose::Nothing);
-        assert_eq!(after_close(true, Some(exe)), AfterClose::Nothing);
+        assert_eq!(after_close(true, Some((exe, reopen))), AfterClose::Nothing);
         assert_eq!(
             after_failed_restart(),
             AfterClose::RaiseClosed,

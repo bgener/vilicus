@@ -38,6 +38,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The version eframe uses: a window that restarts itself must not take the focus.
+winit = { version = "0.30", default-features = false }
+
 [dev-dependencies]
 tokio.workspace = true
 

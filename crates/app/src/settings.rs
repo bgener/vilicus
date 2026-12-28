@@ -1,9 +1,9 @@
 //! Preferences for this computer. The helper owns background work and installation.
-use std::sync::mpsc;
+use std::{path::PathBuf, sync::mpsc};
 
 use eframe::egui::{self, Align, Button, Color32, Frame, Layout, RichText, Stroke, Ui, vec2};
 use vilicus_build::{Build, BuildId};
-use vilicus_helper::{autostart, update};
+use vilicus_helper::{autostart, config, update};
 
 use crate::{
     theme::{self, color},
@@ -23,6 +23,10 @@ pub(super) struct Settings {
     latest: Option<Result<BuildId, String>>,
     #[cfg(any(windows, target_os = "macos"))]
     install: Option<Result<(), &'static str>>,
+    /// "Update automatically", read when Settings opens.
+    automatic: Option<Result<bool, String>>,
+    /// The `helper.toml` that keeps it; `None`: this computer's.
+    file: Option<PathBuf>,
 }
 
 // The symbols come from the bundled Cascadia Mono NF, including on Linux.
@@ -134,6 +138,7 @@ impl Settings {
         if r.clicked() {
             self.open = true;
             self.startup = None;
+            self.automatic = None;
             self.web = Default::default();
         }
     }
@@ -266,13 +271,44 @@ impl Settings {
         }
     }
 
+    /// The "Update automatically" switch; returns whether it is on.
+    fn automatic_switch(&mut self, ui: &mut Ui) -> bool {
+        let file = self.file.clone().unwrap_or_else(config::config_file);
+        let read =
+            || config::auto_update(&file).map_err(|e| format!("Automatic updates are off: {e}"));
+        let automatic = self.automatic.get_or_insert_with(read);
+        // A value that can't be read shows as off, which is how the updater takes it.
+        let on = matches!(automatic, Ok(true));
+        if toggle(
+            ui,
+            "Update automatically",
+            "Check every minute. Install and restart after 30 seconds without input.",
+            on,
+        ) {
+            *automatic = config::set_auto_update(&file, !on)
+                .map(|()| !on)
+                .map_err(|e| format!("Couldn’t change automatic updates: {e}"));
+        }
+        if let Err(error) = automatic {
+            ui.colored_label(crate::sidebar::ERROR, error.as_str());
+        }
+        matches!(automatic, Ok(true))
+    }
+
     fn updates(&mut self, ui: &mut Ui, build: Option<&Build>, restart: bool) -> bool {
         ui.horizontal_wrapped(|ui| {
             heading(ui, "\u{f0ab}", "Updates");
             hint(ui, concat!("Vilicus ", env!("CARGO_PKG_VERSION")));
         });
+        // Only where Vilicus can update itself. Above the restart note: it applies to that too.
+        let automatic =
+            cfg!(any(windows, target_os = "macos")) && build.is_some() && self.automatic_switch(ui);
         if restart {
-            ui.label("Vilicus was updated. Restart the window to finish.");
+            ui.label(if automatic {
+                "Vilicus was updated. The window restarts by itself once Settings is closed and it had no input for 30 seconds."
+            } else {
+                "Vilicus was updated. Restart the window to finish."
+            });
             return ui.add(button("Restart", true)).clicked();
         }
         if let Some(rx) = &self.check {
@@ -293,9 +329,7 @@ impl Settings {
                     .size(12.0)
                     .color(LILAC),
             );
-            if cfg!(any(windows, target_os = "macos")) {
-                hint(ui, "Checks GitHub at startup and every six hours.");
-            } else {
+            if cfg!(not(any(windows, target_os = "macos"))) {
                 hint(ui, "Download and install Linux updates manually.");
             }
         } else {
@@ -437,6 +471,7 @@ mod tests {
             assert!(s.open);
             // Supply a local snapshot without querying the user's login entry.
             s.startup = Some(Ok(false));
+            s.automatic = Some(Ok(true));
             let mut hidden = false;
             let mut show = |events| {
                 frame(width, &ctx, events, |ui| {
@@ -471,11 +506,64 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_switch_is_on_until_turned_off_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("helper.toml");
+        let ctx = egui::Context::default();
+        let mut s = Settings {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        let press = |key| {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            vec![event(true), event(false)]
+        };
+        let render = |s: &mut Settings, events, current: Option<&Build>, restart| {
+            frame(720.0, &ctx, events, |ui| {
+                s.updates(ui, current, restart);
+            })
+        };
+        let supported = cfg!(any(windows, target_os = "macos"));
+        let shown = render(&mut s, vec![], Some(&build()), false);
+        assert_eq!(shown.contains_key("Update automatically"), supported);
+        let dev = render(&mut s, vec![], None, false);
+        assert!(!dev.contains_key("Update automatically"));
+        if !supported {
+            return;
+        }
+        assert_eq!(s.automatic, Some(Ok(true)), "on by default");
+        assert!(!file.exists(), "looking writes nothing");
+        // The switch is the first thing Tab reaches, also while a restart is waiting.
+        render(&mut s, press(egui::Key::Tab), Some(&build()), true);
+        for on in [false, true, false] {
+            render(&mut s, press(egui::Key::Space), Some(&build()), true);
+            assert_eq!(s.automatic, Some(Ok(on)));
+            assert_eq!(config::auto_update(&file).unwrap(), on);
+            let note = render(&mut s, vec![], Some(&build()), true);
+            assert!(note.contains_key("Restart"));
+            let by_hand = "Vilicus was updated. Restart the window to finish.";
+            assert_eq!(note.contains_key(by_hand), !on);
+        }
+        // Read again when Settings opens the next time; unreadable counts as off.
+        std::fs::write(&file, "auto_update = 1").unwrap();
+        s.automatic = None;
+        render(&mut s, vec![], Some(&build()), false);
+        assert!(matches!(s.automatic, Some(Err(_))));
+    }
+
+    #[test]
     fn manual_check_reports_progress_results_and_restart() {
         let ctx = egui::Context::default();
         let (tx, rx) = mpsc::channel();
         let mut s = Settings {
             check: Some(rx),
+            automatic: Some(Ok(false)),
             ..Default::default()
         };
         let render = |s: &mut Settings, current: Option<&Build>, restart| {
@@ -492,6 +580,7 @@ mod tests {
         assert!(!dev.contains_key("Install update"));
         assert!(!dev.contains_key("You’re up to date."));
         s.latest = Some(Ok(BuildId::parse("20261221T111143Z-a6cb32b").unwrap()));
+        // By hand, also with automatic updates off.
         let newer = render(&mut s, Some(&build()), false);
         assert_eq!(
             newer.contains_key("Install update"),

@@ -14,7 +14,7 @@ use eframe::egui::{
     self, Button, Color32, FontData, FontDefinitions, FontFamily, Frame, Margin, RichText,
 };
 use serde::{Deserialize, Serialize};
-use vilicus_build::Build;
+use vilicus_build::{Build, BuildId};
 use vilicus_client::{Client, ConnState, SessionInfo, SessionStatus, Uuid, machines::MachineList};
 #[cfg(not(target_os = "macos"))]
 use vilicus_client::{UPDATE_MAX_SIZE, update::is_local_drive};
@@ -28,7 +28,8 @@ use crate::{
     controller_form::{self, ControllerAction, ControllerRequest, RootDialog, RootReply},
     feed_view::{self, FeedAction, FeedView},
     header::{self, HeaderAction},
-    minimized::Minimized,
+    idle_restart::{IdleRestart, Next, Reopen},
+    minimized::{Minimized, SavedPlace},
     performance::{Counts, Performance},
     project_form::{self, Dialogs, FormReply, ProjectAction, SessionAction},
     sidebar::{self, ShellForm, SidebarAction, SidebarState},
@@ -249,8 +250,14 @@ pub struct App {
     quitting: Arc<AtomicBool>,
     /// The build this window runs (`None` for a development build).
     build: Option<Build>,
-    /// Set by Restart: the exe `main` starts once the window has closed.
-    restart: Arc<Mutex<Option<PathBuf>>>,
+    /// Set by Restart: the exe `main` starts once the window has closed, and how it opens.
+    restart: Arc<Mutex<Option<(PathBuf, Reopen)>>>,
+    /// When the window may restart itself into a newer build.
+    idle: IdleRestart,
+    /// Set until the first frames after a restart are drawn: only a window already shown can be
+    /// minimized, or sent behind the active one if it is maximized (showing it raises it).
+    reopening: Option<Reopen>,
+    saved_place: SavedPlace,
     /// The machine list: this computer's own machine (always machine 0, from `helper.toml`),
     /// the machines of `machines.toml` besides it, and the network that adds its members (kept
     /// across a new client, as the machine ids are).
@@ -340,6 +347,57 @@ fn spawn_signal_thread(
     });
 }
 
+/// Whether a request to join a network still runs (its codes are compared in this window).
+fn joining(join: Option<&vilicus_protocol::JoinProgress>) -> bool {
+    use vilicus_protocol::JoinProgress::*;
+    matches!(
+        join,
+        Some(Connecting { .. } | Code { .. } | Confirmed { .. })
+    )
+}
+
+/// What egui itself holds that a restart would lose or interrupt.
+fn held_open(ctx: &egui::Context) -> Option<&'static str> {
+    let labels = ctx.plugin::<egui::text_selection::LabelSelectionState>();
+    let selected = labels.lock().has_selection();
+    let reasons = [
+        (terminal::covered(ctx), "a menu"),
+        (ctx.input(|i| i.pointer.any_down()), "the mouse"),
+        (selected, "selected text"),
+    ];
+    let open = reasons.into_iter().find(|(holds, _)| *holds);
+    open.map(|(_, reason)| reason)
+}
+
+/// Puts a window that opens without the keyboard behind the one in use, instead of over it.
+#[cfg(windows)]
+fn place_behind_active_window(hwnd: std::num::NonZeroIsize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, IsWindowVisible,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
+    let own = hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: plain calls; `own` is this process's window, and a window that is gone by now
+    // only makes them fail.
+    unsafe {
+        let mut active = GetForegroundWindow();
+        // Placed after an always-on-top window, ours would become one too: go on to the first
+        // normal one below it. A bound, as the order can change meanwhile.
+        for _ in 0..1000 {
+            if active.is_null() {
+                return;
+            }
+            let topmost = GetWindowLongW(active, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            if active != own && !topmost && IsWindowVisible(active) != 0 {
+                let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+                SetWindowPos(own, active, 0, 0, 0, 0, flags);
+                return;
+            }
+            active = GetWindow(active, GW_HWNDNEXT);
+        }
+    }
+}
+
 /// What the header and pane need to know about the selected session, copied under a brief
 /// lock.
 struct Selection {
@@ -371,17 +429,18 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         launch: crate::Launch,
         quitting: Arc<AtomicBool>,
-        restart: Arc<Mutex<Option<PathBuf>>>,
+        restart: Arc<Mutex<Option<(PathBuf, Reopen)>>>,
     ) -> App {
         let crate::Launch {
             mut notes,
             first_launch,
             launcher,
+            reopen,
         } = launch;
         install_fonts(&cc.egui_ctx);
         install_style(&cc.egui_ctx);
         let show = Arc::new(AtomicBool::new(false));
-        let show_feed = Arc::new(AtomicBool::new(false));
+        let show_feed = Arc::new(AtomicBool::new(reopen.feed));
         if vilicus_helper::onboarding_test::directory().is_none() {
             spawn_signal_thread(
                 cc.egui_ctx.clone(),
@@ -452,8 +511,15 @@ impl App {
             quitting,
             build: vilicus_build::current(),
             restart,
+            idle: IdleRestart::default(),
+            reopening: (reopen.background || reopen.minimized).then_some(reopen),
+            saved_place: SavedPlace::new(cc.storage),
             machine_list: MachineList::default(),
         };
+        #[cfg(windows)]
+        if let (Some(hwnd), Some(_)) = (app.hwnd, app.reopening) {
+            place_behind_active_window(hwnd);
+        }
         app.load(&cc.egui_ctx);
         app
     }
@@ -1093,6 +1159,11 @@ impl FeedAction {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let now = self.clock.elapsed().as_secs_f64();
+        self.idle.events(&input.events, now);
+        if !input.hovered_files.is_empty() || !input.dropped_files.is_empty() {
+            self.idle.used(now);
+        }
         #[cfg(windows)]
         let native = self.hwnd.map(|hwnd| keyboard_focus(hwnd, input));
         #[cfg(not(windows))]
@@ -1116,11 +1187,21 @@ impl eframe::App for App {
         eframe::set_value(storage, KEY_FORMS, &self.forms_to_save());
         eframe::set_value(storage, KEY_PENDING_CLOSES, &self.pending_closes);
         save_sidebar(storage, &self.sidebar);
+        #[cfg(windows)]
+        let minimized = self.hwnd.is_some_and(|hwnd| {
+            // SAFETY: a plain call on this process's own window.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd.get() as _) != 0 }
+        });
+        // Elsewhere a minimized window keeps its size.
+        #[cfg(not(windows))]
+        let minimized = false;
+        self.saved_place.save(storage, minimized);
     }
 
     /// Runs every tick, also while the window is hidden, so signals are handled here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let start = Instant::now();
+        self.finish_reopening(ctx);
         // The launcher can wait up to ten seconds. Never block the first frame or typing.
         if let Some(launcher) = self.launcher.take() {
             if launcher.is_finished() {
@@ -1140,12 +1221,17 @@ impl eframe::App for App {
         if let Some(request) = self.tabs.as_ref().and_then(|tabs| tabs.request()) {
             use crate::switching::windows_tabs::Request;
             self.show.store(true, Ordering::SeqCst);
+            self.idle.used(self.clock.elapsed().as_secs_f64());
             match request {
                 Request::Switch(target) => self.select_session(ctx, target),
                 Request::Close(target) => {
                     self.confirm_close.get_or_insert(target);
                 }
             }
+        }
+        if self.show.load(Ordering::SeqCst) {
+            // Someone opened Vilicus from the tray or the Start menu.
+            self.idle.used(self.clock.elapsed().as_secs_f64());
         }
         apply_signals(ctx, &self.show, &self.quitting);
         if !self.pending_closes.is_empty()
@@ -1193,10 +1279,12 @@ impl eframe::App for App {
                 timing.finish("dispatched");
             }
         }
+        self.restart_when_idle(ctx, now, focused);
         self.performance.record_logic(start.elapsed());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.idle.drawn();
         let cpu_start = crate::performance::thread_cpu_us();
         let start = Instant::now();
         let mut frame = Counts {
@@ -1256,6 +1344,111 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Closes the window; `main` starts `exe` after that (eframe saves the window's state first).
+    fn restart_into(&self, ctx: &egui::Context, exe: PathBuf, reopen: Reopen) {
+        *self.restart.lock().unwrap_or_else(|e| e.into_inner()) = Some((exe, reopen));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// After a restart: puts the window where the old one was, once it's shown. In `logic`, as a
+    /// covered window may draw no second frame.
+    fn finish_reopening(&mut self, ctx: &egui::Context) {
+        let Some(reopen) = self.reopening else { return };
+        // eframe shows the window after the first frame.
+        if ctx.cumulative_frame_nr() == 0 {
+            ctx.request_repaint_after(Duration::from_millis(10));
+            return;
+        }
+        self.reopening = None;
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            place_behind_active_window(hwnd);
+        }
+        if reopen.minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// With automatic updates on, restarts the window into the newer build this computer's
+    /// background part runs: once nobody has used the window for a while and nothing in it would
+    /// be lost. In `logic`, so a minimized window does it too.
+    fn restart_when_idle(&mut self, ctx: &egui::Context, now: f64, focused: bool) {
+        let Some(window) = &self.build else { return };
+        // Only this computer's own machine (0) is asked, and cheaply: this runs on every tick.
+        let newer = (self.client.as_ref())
+            .filter(|client| client.machine_count() > 0)
+            .and_then(|client| BuildId::parse(client.lock(0).helper.build.as_deref()?))
+            .filter(|running| *running > window.id);
+        let mut idle = std::mem::take(&mut self.idle);
+        let in_use = || self.quitting.load(Ordering::SeqCst) || self.in_use(ctx).is_some();
+        let next = idle.decide(newer.as_ref(), now, in_use, &config::helper_file());
+        self.idle = idle;
+        let again = match next {
+            Next::Nothing => return,
+            Next::Wait(again) => Some(again),
+            Next::Ready => None,
+        };
+        let target = match (&again, &self.client) {
+            (None, Some(client)) => {
+                let machines = tree::machine_views(client, &computer_name());
+                restart_target(self.build.as_ref(), &machines)
+            }
+            _ => None,
+        };
+        let (Some(exe), Some(build)) = (target, newer) else {
+            // Without a target: the background part is away right now.
+            let again = again.unwrap_or_else(|| self.idle.postpone(now));
+            ctx.request_repaint_after(again);
+            return;
+        };
+        self.idle.tried(build);
+        if restart_checked(window, &exe) {
+            let reopen = Reopen {
+                background: !focused,
+                minimized: ctx.input(|i| i.viewport().minimized.unwrap_or(false)),
+                feed: self.sidebar.feed_selected,
+            };
+            self.restart_into(ctx, exe, reopen);
+        }
+    }
+
+    /// What a restart now would lose or interrupt, if anything.
+    fn in_use(&self, ctx: &egui::Context) -> Option<&'static str> {
+        let reasons = [
+            (self.onboarding.is_some(), "first-run setup"),
+            (self.launcher.is_some(), "the background part starts"),
+            (
+                self.settings.open || self.performance.open || self.confirm_close.is_some(),
+                "a dialog",
+            ),
+            (
+                self.projects.is_open() || !self.projects.background.is_empty(),
+                "a project change",
+            ),
+            (self.sidebar.has_draft(), "a sidebar form"),
+            (self.feed.has_draft(), "a reply"),
+            (
+                self.downloads.is_open() || self.path_copy.is_busy(),
+                "a file",
+            ),
+        ];
+        let open = reasons.into_iter().find(|(holds, _)| *holds);
+        if let Some(reason) = open.map(|(_, reason)| reason).or_else(|| held_open(ctx)) {
+            return Some(reason);
+        }
+        let client = self.client.as_ref()?;
+        for m in 0..client.machine_count() {
+            let state = client.lock(m);
+            if joining(state.join.as_ref()) || !state.join_requests.is_empty() {
+                return Some("a computer joining");
+            }
+        }
+        // The place in the history and the selection are the shown session's.
+        let (m, id) = self.attached?;
+        let scrolled = (client.lock(m).screens.get(&id)).is_some_and(|s| s.scroll() > 0);
+        (scrolled || terminal::has_selection(ctx)).then_some("the terminal's text")
+    }
+
     fn select_session(&mut self, ctx: &egui::Context, target: (usize, Uuid)) {
         self.selected = Some(target);
         self.sidebar.feed_selected = false;
@@ -1397,8 +1590,7 @@ impl App {
                 if let (Some(exe), Some(window)) = (restart, self.build.as_ref())
                     && restart_checked(window, &exe)
                 {
-                    *self.restart.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.restart_into(ui.ctx(), exe, Reopen::default());
                 }
             }
             Some(SidebarAction::Reload) => {
@@ -2132,6 +2324,79 @@ mod tests {
             exe: Some(r"C:\v\vilicus.exe".into()),
             via: None,
             net: Default::default(),
+        }
+    }
+
+    #[test]
+    fn what_egui_holds_keeps_the_window_open() {
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>, modal: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut text = egui::Rect::NOTHING;
+            ctx.run_ui(input, |ui| {
+                text = ui.label("some text to select").rect;
+                if modal {
+                    egui::Modal::new(egui::Id::unique("modal")).show(ui.ctx(), |ui| ui.label("?"));
+                }
+            })
+            .drop_without_applying_deltas();
+            text
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![], false);
+        let text = frame(vec![], false);
+        assert_eq!(held_open(&ctx), None);
+        frame(vec![], true);
+        assert_eq!(held_open(&ctx), Some("a menu"));
+        frame(vec![], false);
+        frame(vec![], false);
+        assert_eq!(held_open(&ctx), None);
+        // Text dragged over in the feed or a note stays selected once the button is up.
+        let (from, to) = (text.left_center(), text.right_center());
+        frame(vec![egui::Event::PointerMoved(from)], false);
+        frame(vec![button(from, true)], false);
+        assert_eq!(held_open(&ctx), Some("the mouse"));
+        frame(vec![egui::Event::PointerMoved(to)], false);
+        frame(vec![button(to, false)], false);
+        assert_eq!(held_open(&ctx), Some("selected text"));
+    }
+
+    #[test]
+    fn a_join_in_progress_keeps_the_window_open() {
+        use vilicus_protocol::JoinProgress::*;
+        let (code, to) = ("123456".to_owned(), "Office".to_owned());
+        for (progress, expected) in [
+            (Some(Connecting { to: to.clone() }), true),
+            (
+                Some(Code {
+                    code: code.clone(),
+                    to: to.clone(),
+                }),
+                true,
+            ),
+            (Some(Confirmed { code, to }), true),
+            (Some(Joined { members: 2 }), false),
+            (
+                Some(Ended {
+                    reason: "declined".into(),
+                }),
+                false,
+            ),
+            (None, false),
+        ] {
+            assert_eq!(joining(progress.as_ref()), expected, "{progress:?}");
         }
     }
 
