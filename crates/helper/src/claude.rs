@@ -2568,7 +2568,7 @@ impl Claude {
     }
 
     /// Makes controller `id` one that a Vilicus from before `follows_rename` started.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn test_older(&self, id: Uuid) {
         if let Some(r) = lock(&self.state).records.get_mut(&id) {
             r.follows_rename = false;
