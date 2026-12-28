@@ -63,7 +63,7 @@ use crate::{
     claude::{Claude, ClaudeConfig, ControllerRecord, collapse, now_ms, process_running},
     hub::{Hub, SpawnRequest},
     log,
-    projects::{check_name, key},
+    projects::{key, known_name},
 };
 
 /// The message a restarted controller gets first (the tag supplies `[Vilicus] `).
@@ -502,7 +502,7 @@ fn summaries(hub: &Hub, found: &Found) {
 /// `The <Project> controller isn't running` when it has no running session here. Blocking:
 /// saves its record.
 pub(crate) fn summary_now(hub: &Hub, project: &str) -> Result<(), String> {
-    let project = check_name("Project", project)?;
+    let project = known_name("Project", project)?;
     queue_summary(hub, &project)?;
     log::line(format!(
         "asked {} for its standup summary now",
@@ -720,7 +720,7 @@ fn codex_mcp_args(exe: &Path, argv: Vec<&str>, id: Uuid) -> Vec<String> {
     let env_vars = if cfg!(windows) {
         r#"["APPDATA","LOCALAPPDATA","COMPUTERNAME","VILICUS_MCP_KEY","VILICUS_DIAGNOSTICS"]"#
     } else {
-        r#"["HOME","XDG_CONFIG_HOME","VILICUS_MCP_KEY","VILICUS_DIAGNOSTICS"]"#
+        r#"["HOME","XDG_CONFIG_HOME","XDG_STATE_HOME","VILICUS_MCP_KEY","VILICUS_DIAGNOSTICS"]"#
     };
     vec![
         "-c".to_owned(),

@@ -15,10 +15,9 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 use vilicus_build::Build;
-use vilicus_client::{
-    Client, ConnState, SessionInfo, SessionStatus, UPDATE_MAX_SIZE, Uuid, machines::MachineList,
-    update::is_local_drive,
-};
+use vilicus_client::{Client, ConnState, SessionInfo, SessionStatus, Uuid, machines::MachineList};
+#[cfg(not(target_os = "macos"))]
+use vilicus_client::{UPDATE_MAX_SIZE, update::is_local_drive};
 use vilicus_helper::signal::{Signal, Waiter};
 use vilicus_term::Screen;
 
@@ -48,7 +47,20 @@ const KEY_PENDING_CLOSES: &str = "pending_closes";
 const KEY_FORMS: &str = "forms";
 /// This computer's name, as the helper reports it as `hostname`.
 pub fn computer_name() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_default()
+    vilicus_helper::hostname_or("")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_path() -> Option<&'static Path> {
+    static INSTALLED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| std::env::current_exe().ok()?.canonicalize().ok())
+        .as_deref()
+}
+
+#[cfg(target_os = "macos")]
+fn is_local_drive(path: &Path) -> bool {
+    installed_path() == Some(path)
 }
 
 /// The exe to restart into: the local machine's, when this window has a build and the local
@@ -64,7 +76,7 @@ pub fn restart_target(window: Option<&Build>, machines: &[MachineView]) -> Optio
         .filter(|exe| is_local_drive(exe))
 }
 
-/// Whether Restart may start `exe`: a file on a local drive, of at most [`UPDATE_MAX_SIZE`]
+/// Whether Restart may start `exe`: a file on a local drive, of at most `UPDATE_MAX_SIZE`
 /// bytes, whose stamp carries a build newer than the window's. "Local" and the path come from
 /// whichever helper claims this computer's name, so the file is checked, not its word.
 /// Blocking: reads the file.
@@ -72,9 +84,14 @@ pub fn restart_checked(window: &Build, exe: &Path) -> bool {
     if !is_local_drive(exe) {
         return false;
     }
-    let fits = std::fs::metadata(exe).is_ok_and(|m| m.is_file() && m.len() <= UPDATE_MAX_SIZE);
-    fits && vilicus_build::read_file(exe)
-        .is_ok_and(|info| info.build.is_some_and(|build| build.id > window.id))
+    #[cfg(target_os = "macos")]
+    return vilicus_helper::update::macos::restart_verified(exe, window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let fits = std::fs::metadata(exe).is_ok_and(|m| m.is_file() && m.len() <= UPDATE_MAX_SIZE);
+        fits && vilicus_build::read_file(exe)
+            .is_ok_and(|info| info.build.is_some_and(|build| build.id > window.id))
+    }
 }
 
 /// The task form's last command per project key.
@@ -183,6 +200,7 @@ pub struct App {
     performance: Performance,
     settings: crate::settings::Settings,
     downloads: crate::downloads::Downloads,
+    path_copy: crate::path_copy::PathCopy,
     client: Option<Client>,
     config_error: Option<String>,
     selected: Option<(usize, Uuid)>,
@@ -385,6 +403,7 @@ impl App {
             performance: Performance::new(cc.egui_ctx.clone(), computer_name()),
             settings: Default::default(),
             downloads: Default::default(),
+            path_copy: Default::default(),
             client: None,
             config_error: None,
             selected: None,
@@ -474,6 +493,8 @@ impl App {
         }
         self.performance.client_reset();
         self.downloads.client_reset();
+        self.path_copy.client_reset();
+        self.feed.client_reset();
         self.restore = self.selection_to_save();
         self.saved_forms = self.forms_to_save();
         self.client = None;
@@ -1006,6 +1027,14 @@ fn keyboard_focus(hwnd: std::num::NonZeroIsize, input: &egui::RawInput) -> bool 
     }
 }
 
+/// Whether Insert is down, as of the last message this thread handled.
+#[cfg(windows)]
+fn insert_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_INSERT};
+    // SAFETY: takes no pointers.
+    unsafe { GetKeyState(i32::from(VK_INSERT)) < 0 }
+}
+
 /// Keep egui's keyboard gate and the viewport used for auto-fit in agreement.
 fn sync_window_focus(input: &mut egui::RawInput, native: Option<bool>) {
     if let Some(focused) = native.or(input.viewport().focused) {
@@ -1083,6 +1112,9 @@ impl eframe::App for App {
         #[cfg(not(windows))]
         let native = None;
         sync_window_focus(input, native);
+        #[cfg(windows)]
+        terminal::mark_insert_copies(&mut input.events, insert_down());
+        terminal::before_frame(ctx);
         if ctx.memory(|m| m.top_modal_layer().is_none())
             && let Some(target) = self.history.keyboard(input, self.selected)
         {
@@ -1189,6 +1221,7 @@ impl eframe::App for App {
         let mut pane = None;
         self.draw(ui, &mut frame, &mut pane);
         self.downloads.show(ui.ctx(), self.client.as_ref());
+        self.path_copy.show(ui.ctx());
         if self.performance.open {
             let recipient = self.selected.and_then(|(m, id)| {
                 let sel = self.selection((m, id))?;
@@ -1638,14 +1671,15 @@ impl App {
         if let (Some((m, id)), Some(sel), Some(term), Some(client)) =
             (self.selected, &selection, term, &self.client)
         {
-            // Nothing reaches the session while a dialog is open.
+            // Nothing reaches the session while a dialog, menu or popup is open.
             let typing = recovery.is_none()
                 && self.onboarding.is_none()
                 && sel.accepts_input()
                 && self.confirm_close.is_none()
                 && !self.projects.is_open()
                 && !self.performance.open
-                && !settings_open;
+                && !settings_open
+                && !terminal::covered(ui.ctx());
             if let Some(path) = term.open_file
                 && let Some(info) = &sel.info
             {
@@ -1658,12 +1692,22 @@ impl App {
                 };
                 self.downloads.start(client, m, &sel.machine, target);
             }
+            if let Some((path, at)) = term.copy_path
+                && let Some(info) = &sel.info
+            {
+                let _timing = ui_action("terminal.copy_path");
+                let lookup = client.find_path(m, id, path, info.cwd.clone(), m == 0);
+                let machine = (m != 0).then(|| sel.machine.clone());
+                self.path_copy.start(lookup, machine, at);
+            }
             let mut input = if typing { term.input } else { Vec::new() };
+            let mut takes_size = term.takes_size;
             let _timing = header_action.as_ref().map(|a| ui_action(a.log_name()));
             match header_action {
                 Some(HeaderAction::Send(bytes)) => {
                     if typing {
                         input.extend(bytes);
+                        takes_size = true;
                         if let Some(screen) = client.lock(m).screens.get_mut(&id) {
                             screen.set_scroll(0);
                         }
@@ -1683,7 +1727,11 @@ impl App {
                 let _timing = ui_action("terminal.input");
                 frame.input_batches = 1;
                 frame.input_bytes = input.len() as u64;
-                client.input(m, id, input, term.pane);
+                if takes_size {
+                    client.input(m, id, input, term.pane);
+                } else {
+                    client.input_without_resize(m, id, input);
+                }
             }
             if term.fit && !sel.offline {
                 let _timing = ui_action("terminal.fit");
@@ -1820,6 +1868,22 @@ fn install_fonts(ctx: &egui::Context) {
         FontFamily::Proportional,
         false,
     );
+    #[cfg(target_os = "macos")]
+    {
+        let apple_symbols = PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf");
+        add(
+            "apple-symbols",
+            apple_symbols.clone(),
+            FontFamily::Monospace,
+            false,
+        );
+        add(
+            "apple-symbols-ui",
+            apple_symbols,
+            FontFamily::Proportional,
+            false,
+        );
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -2192,6 +2256,24 @@ mod tests {
         ] {
             assert!(!restart_checked(&window, Path::new(exe)), "{exe}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fonts_layout_interface_and_agent_symbols() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut laid_out = false;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap(
+                "Vilicus ◐ ⚠ ✻ ⏺".to_owned(),
+                egui::FontId::monospace(14.0),
+                egui::Color32::WHITE,
+            );
+            laid_out = galley.size().x > 0.0 && galley.size().y > 0.0;
+        })
+        .drop_without_applying_deltas();
+        assert!(laid_out);
     }
 
     #[test]

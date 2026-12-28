@@ -6,13 +6,14 @@ mod autofit;
 mod config;
 mod controller_form;
 mod downloads;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod external_terminal;
 mod factory;
 mod feed_view;
 mod header;
 mod minimized;
 mod onboarding;
+mod path_copy;
 mod performance;
 mod privacy;
 mod project_form;
@@ -235,6 +236,16 @@ fn start_window(exe: &Path) -> std::io::Result<()> {
 }
 
 fn run_onboarding_test() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    let dir = tempfile::Builder::new()
+        .prefix("vilicus-onboarding-")
+        .tempdir_in("/tmp")
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("vilicus-onboarding-")
+                .tempdir()
+        })?;
+    #[cfg(not(unix))]
     let dir = tempfile::Builder::new()
         .prefix("vilicus-onboarding-")
         .tempdir()?;
@@ -270,6 +281,9 @@ fn run_window() -> eframe::Result<()> {
         // Can't tell: better a second window than none.
         Err(_) => None,
     };
+    // Capture the original name before an update can replace the running image.
+    #[cfg(target_os = "macos")]
+    let _ = app::installed_path();
     let launch = prepare_background();
     let quitting = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(Mutex::new(None));

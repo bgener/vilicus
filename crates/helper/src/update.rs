@@ -1,5 +1,5 @@
-//! On Windows one background thread checks GitHub Releases and installs verified builds.
-//! The thread waits for a quiet moment before handing over to the existing watcher.
+//! On Windows and macOS one background thread checks GitHub Releases and installs verified builds.
+//! The thread waits for a quiet moment before handing over to the replacement.
 //! No window, machine connection or GitHub credentials are required.
 
 use std::{
@@ -94,7 +94,7 @@ pub struct Placed {
 
 /// Start only in the real background process, after start-up cleanup. One worker
 /// serializes downloading, checking and waiting for idle, even across slow downloads.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn start(hub: Arc<Hub>) {
     if !hub
         .update_config()
@@ -106,7 +106,7 @@ pub(crate) fn start(hub: Arc<Hub>) {
         .name("release-check".into())
         .spawn(move || {
             use crate::signal::{Signal, Waiter};
-            // An auto-reset event coalesces requests while the same worker is busy.
+            // A local signal wakes the same worker for a manual check.
             let wake = Waiter::new(&[Signal::CheckUpdates]).inspect_err(|e| {
                 log::line(format!("update: manual check unavailable: {e}"));
             });
@@ -181,11 +181,7 @@ fn download(name: &str, limit: u64, timeout_secs: u64) -> anyhow::Result<Vec<u8>
 pub fn latest_build() -> anyhow::Result<BuildId> {
     let (_, manifest, build) =
         fetch_manifest(&Keys::publisher(), |name, limit| download(name, limit, 30))?;
-    let os = if cfg!(windows) {
-        WINDOWS
-    } else {
-        vilicus_release::LINUX
-    };
+    let os = release_os().context("No release for this platform")?;
     ensure!(
         manifest.entry(os, Arch::current()).is_some(),
         "No release for this platform"
@@ -193,16 +189,36 @@ pub fn latest_build() -> anyhow::Result<BuildId> {
     Ok(build)
 }
 
+fn release_os() -> Option<&'static str> {
+    if cfg!(windows) {
+        Some(WINDOWS)
+    } else if cfg!(target_os = "macos") {
+        Some(vilicus_release::MACOS)
+    } else if cfg!(target_os = "linux") {
+        Some(vilicus_release::LINUX)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+fn manifest_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        vilicus_release::MACOS_FILE_NAME
+    } else {
+        vilicus_release::FILE_NAME
+    }
+}
+
 fn fetch_manifest(
     keys: &Keys,
     mut fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<(String, Manifest, BuildId)> {
     let text = String::from_utf8(
-        fetch(
-            vilicus_release::FILE_NAME,
-            vilicus_release::MAX_ENVELOPE as u64,
-        )
-        .context("downloading the release manifest")?,
+        fetch(manifest_name(), vilicus_release::MAX_ENVELOPE as u64)
+            .context("downloading the release manifest")?,
     )?;
     let manifest = vilicus_release::verify(&text, keys)
         .map_err(anyhow::Error::msg)?
@@ -212,7 +228,7 @@ fn fetch_manifest(
 }
 
 /// One blocking check. Fetch the small signed manifest first. Only the matching
-/// Windows archive for a wanted build is requested. Tests supply in-memory assets.
+/// archive for a wanted build is requested. Tests supply in-memory assets.
 pub fn check_release(
     hub: &Hub,
     mut fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
@@ -231,21 +247,22 @@ pub fn check_release(
     if unwanted(cfg, &running.id, &build).is_some() {
         return Ok(());
     }
+    let (os, binary) = if cfg!(target_os = "macos") {
+        (vilicus_release::MACOS, "vilicus")
+    } else {
+        (WINDOWS, "vilicus.exe")
+    };
     let entry = manifest
-        .entry(WINDOWS, cfg.arch)
+        .entry(os, cfg.arch)
         .context("no release for this processor")?;
     ensure!(
-        entry.name == "vilicus.exe" && (1..=MAX_SIZE).contains(&entry.size),
-        "invalid Windows release file"
+        entry.name == binary && (1..=MAX_SIZE).contains(&entry.size),
+        "invalid release file"
     );
-    let name = format!(
-        "vilicus-{}-windows-{}.zip",
-        build.as_str(),
-        cfg.arch.as_str()
-    );
+    let name = format!("vilicus-{}-{os}-{}.zip", build.as_str(), cfg.arch.as_str());
     log::line(format!("update: downloading {name}"));
     let archive = fetch(&name, MAX_SIZE).with_context(|| format!("downloading {name}"))?;
-    let temp = stage(cfg, &manifest, entry.size, archive)?;
+    let temp = stage(cfg, &manifest, entry.size, binary, archive)?;
     let checked = Checked {
         build,
         temp,
@@ -266,10 +283,11 @@ fn stage(
     cfg: &UpdateConfig,
     manifest: &Manifest,
     size: u64,
+    binary: &str,
     archive: Vec<u8>,
 ) -> anyhow::Result<PathBuf> {
     let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
-    let exe = zip.by_name("vilicus.exe")?;
+    let exe = zip.by_name(binary)?;
     ensure!(
         exe.is_file() && exe.size() == size,
         "unexpected executable in release archive"
@@ -281,7 +299,7 @@ fn stage(
         ensure!(written == size, "wrong executable length");
         file.sync_all()?;
         drop(file);
-        check(cfg, &path, manifest)
+        check(cfg, &path, manifest, binary)
     })();
     if let Err(e) = result {
         remove_temp(&path);
@@ -355,7 +373,11 @@ fn install(hub: &Hub, checked: Checked) {
         remove_temp(&checked.temp);
         return;
     };
-    let placed = match put_in_place(own, &cfg.exe, &checked.temp) {
+    #[cfg(target_os = "macos")]
+    let result = macos::replace(cfg, own, &checked);
+    #[cfg(not(target_os = "macos"))]
+    let result = put_in_place(own, &cfg.exe, &checked.temp);
+    let placed = match result {
         Ok(placed) => placed,
         Err(e) => {
             log::line(format!(
@@ -383,7 +405,7 @@ fn install(hub: &Hub, checked: Checked) {
 /// ([`vilicus_release::FILE_NAME`]). A rollback may leave a stale copy, so the
 /// next check always fetches and verifies the release manifest afresh.
 pub fn write_manifest(exe: &Path, manifest: &str) {
-    let path = exe.with_file_name(vilicus_release::FILE_NAME);
+    let path = exe.with_file_name(manifest_name());
     if let Err(e) = write_atomic(&path, manifest) {
         log::line(format!("update: can't write {}: {e}", path.display()));
     }
@@ -587,17 +609,22 @@ pub(crate) fn file_stamp() -> String {
 }
 
 /// The checks after the last byte: size, SHA-256, and what the file says about itself.
-fn check(cfg: &UpdateConfig, path: &Path, manifest: &Manifest) -> anyhow::Result<()> {
+fn check(cfg: &UpdateConfig, path: &Path, manifest: &Manifest, binary: &str) -> anyhow::Result<()> {
     let len = fs::metadata(path)?.len();
     let sha = vilicus_build::sha256_file(path)?;
     let info = vilicus_build::read_file(path)?;
     let build = info.build.context("the file carries no build id")?;
+    let (os, arch) = if binary == "vilicus" {
+        (vilicus_release::MACOS, vilicus_build::macho_arch(path)?)
+    } else {
+        (WINDOWS, info.arch)
+    };
     manifest
-        .covers(build.id.as_str(), WINDOWS, cfg.arch, len, &sha)
+        .covers(build.id.as_str(), os, cfg.arch, len, &sha)
         .map_err(anyhow::Error::msg)?;
     ensure!(build.published, "the file is not a published build");
     ensure!(
-        info.arch == Some(cfg.arch),
+        arch == Some(cfg.arch),
         "the file is not for this machine's processor type"
     );
     let running = cfg
@@ -969,5 +996,75 @@ mod tests {
         expected.sort();
         assert_eq!(names(dir.path()), expected);
         drop(held);
+    }
+
+    #[test]
+    fn mac_zip_checks_signed_contents_architecture_stamp_and_name() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use vilicus_release::{MACOS, testing};
+
+        let dir = tempfile::tempdir().unwrap();
+        let build = "20261209T120000Z-abcdef1";
+        let older = Build {
+            id: BuildId::parse("20261208T120000Z-abcdef1").unwrap(),
+            published: true,
+        };
+        let mut cfg = UpdateConfig::new(
+            dir.path().join("vilicus"),
+            Some(older),
+            Arch::Arm64,
+            dir.path().join("failed.toml"),
+        );
+        cfg.keys = testing::keys(1);
+        let mut bytes = vec![0; 32];
+        bytes[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+        bytes.extend(format!("VILICUS-STAMP-v1|{build}|1|END").as_bytes());
+        let signed = |data: &[u8]| {
+            let hash = format!("{:x}", Sha256::digest(data));
+            let text = testing::signed(
+                &testing::key(1),
+                build,
+                &[(MACOS, Arch::Arm64, data.len() as u64, &hash)],
+            );
+            vilicus_release::verify(&text, &cfg.keys).unwrap().manifest
+        };
+        let unpack = |name: &str, data: &[u8], manifest: &Manifest| {
+            let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(data).unwrap();
+            stage(
+                &cfg,
+                manifest,
+                data.len() as u64,
+                "vilicus",
+                archive.finish().unwrap().into_inner(),
+            )
+        };
+        let good = signed(&bytes);
+        let staged = unpack("vilicus", &bytes, &good).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), bytes);
+        fs::remove_file(staged).unwrap();
+        assert!(unpack("nested/vilicus", &bytes, &good).is_err());
+        bytes[4] = 7; // x86_64, including a manifest signed with the wrong architecture
+        assert!(unpack("vilicus", &bytes, &good).is_err());
+        assert!(unpack("vilicus", &bytes, &signed(&bytes)).is_err());
+        bytes[4] = 12;
+        let flag = bytes.len() - 5;
+        bytes[flag] = b'0';
+        assert!(unpack("vilicus", &bytes, &signed(&bytes)).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn release_os_matches_manifest_platforms() {
+        assert_eq!(
+            release_os().is_some(),
+            cfg!(any(windows, target_os = "linux", target_os = "macos"))
+        );
     }
 }

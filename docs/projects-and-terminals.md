@@ -57,15 +57,17 @@ The sidebar shows every machine's sessions as one tree: project → task → ses
 has a colour and, per machine, a folder.
 
 - **+ Project** (below the tree) sets one up: a name, a colour from the palette of 8 swatches,
-  **Load direnv**, and a folder per machine (a full path, like `C:\Work\Acme`). Leave a
+  **Load direnv**, and a folder per machine (a full path, like `C:\Work\Acme`). The name is
+  optional: without one, a new project is called after its folder (`Acme`), or after the first
+  one filled in when several machines have one. Leave a
   machine's folder empty if the project isn't there. If a folder doesn't exist on its machine
   yet, Save says so under that field (`… doesn't exist on Laptop: it will be created`) and turns
   into **Create folder and save**, which creates it there, with any missing parent folders.
   Change the field and the offer goes away. A machine with an older Vilicus answers `Folder
   not found` instead. A project's **⋯** menu has Edit (the same form) and Remove (its sessions
   keep running).
-- **+** on a project's header starts a session for a new task: name it, choose the machine and the
-  command (default `claude`). **+ Session** on a task row starts another session for that task,
+- **+** on a project's header starts a session for a new task: name it (or leave the name empty
+  and the task is called `.`), choose the machine and the command (default `claude`). **+ Session** on a task row starts another session for that task,
   by default on the machine of the task's latest session. Both offer only the machines that
   have a folder for the project and are online with a helper that supports projects; the form
   shows a choice when there is more than one. Right-click a project session for **Rename
@@ -115,7 +117,8 @@ See [Restoring work after a restart](workspace-restore.md) for session recovery.
 
 - **Drag** over the console to select text; it is copied when you release the button, and a
   short "Copied" note shows. **Ctrl+C** still goes to the program as an interrupt: the text is
-  already copied on release. In Claude Code (which takes the mouse itself) hold **Shift** while
+  already copied on release. **Ctrl+Insert** (and **Cmd+C** on macOS) copies the shown selection
+  again; it never interrupts. In Claude Code (which takes the mouse itself) hold **Shift** while
   dragging, and for **double-click** (a word) and **triple-click** (a line) too. **Shift+drag**
   copies each displayed row on its own line, including blank lines and rows wrapped at the
   edge of the console. While you are
@@ -126,14 +129,18 @@ See [Restoring work after a restart](workspace-restore.md) for session recovery.
   while the window is in the background is dropped. Claude Code also runs PowerShell's
   `Set-Clipboard` on the computer the session runs on, and shows its note whether that worked or
   not. Programs can't read the clipboard through the console.
-- **Ctrl+click** a link to open it in the default browser; the pane takes that click even when
+- **Ctrl+click** (or **Cmd+click** on macOS) a link to open it in the default browser; the pane takes that click even when
   the program has the mouse. Only `http://` and `https://` links that are visible as text are
   found; a link hidden behind other text isn't seen. A `localhost` link printed by a remote
   session opens on this computer, not on the remote one.
-- **Ctrl+click a file path** to open it on this computer. For names with spaces, you can select the
+- **Ctrl+click a file path** (or **Cmd+click** on macOS) to open it on this computer. For names with spaces, you can select the
   full path first, then Ctrl+click inside the highlight. Downloads start immediately. Relative
   paths use the session’s last recorded directory or its launch directory. If the file can’t
   be opened there, enter the source folder and choose **Retry**.
+- **Ctrl+Shift+click a file path** (or **Cmd+Shift+click** on macOS) to copy its full path. A note beside the pointer shows the path
+  that was copied. Relative paths are looked up in the same folders, then in the one the session
+  started in. If there is no such file, the note says so and the clipboard keeps what it had. A
+  `:line` ending isn't copied. For a session on another computer it is the path on that computer.
 - From a connected network member, the desktop saves the copy in
   `Downloads/Vilicus/<project>/<task>/`. Existing copies get a numbered sibling. Transfers
   lasting over 400 ms show progress and **Cancel** at the bottom right, including after switching

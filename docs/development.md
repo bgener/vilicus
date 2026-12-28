@@ -21,7 +21,7 @@ On Windows, first run `. .\scripts\dev-env.ps1` in PowerShell when using the pro
 ## Continuous integration
 
 For pushes and pull requests to `main`, [CI](../.github/workflows/ci.yml) builds, tests and
-lints on GitHub-hosted Windows x64 and Ubuntu x64 machines. Each platform runs
+lints on GitHub-hosted Windows x64, Ubuntu x64 and macOS ARM64 machines. Each platform runs
 `cargo nextest run --locked --workspace --test-threads 4 --no-fail-fast` in isolated test
 processes, `cargo test --locked --workspace --doc` for doctests and
 `cargo clippy --locked --workspace --all-targets -- -D warnings`. Separate Ubuntu jobs check
@@ -32,7 +32,8 @@ The [crate map and build notes](../CLAUDE.md) describe the workspace, and the [t
 ## Building release archives
 
 The **Checked release archives** GitHub Actions workflow builds Windows x64, Windows ARM64
-and Linux x64. Run it manually to prepare preview archives. A tag named
+and Linux x64, plus macOS ARM64 and x64. Run it manually to prepare preview archives.
+For [offline Mac signing](signed-updates.md#macos), set the published build ID. A tag named
 `build-YYYYMMDDTHHMMSSZ-<commit>` builds archives with that updater ID and the published
 flag. The workflow checks that the tag identifies the checked-out commit. Each job stages the
 checked executable and the three license notices and uploads its archive as a workflow artifact.
@@ -65,6 +66,11 @@ In your trace viewer, filter by service `vilicus` and follow a session with `vil
 - Agent spans show `gen_ai.agent.name` and, when available, `gen_ai.conversation.id`.
 - `vilicus.session.stuck` means startup timed out. It cannot detect a hang during a turn.
 - `vilicus.message.failed` with `UnconfirmedDraft` means the agent never confirmed submission.
+
+A zero batch delay, queue size or batch size disables tracing. An oversized queue
+that cannot fit in the process address space also disables tracing. After an export
+error, a successful response confirms the collector replied. Check the collector
+for rejected spans if you need to verify ingestion.
 
 Traces omit prompts, terminal output and credentials. Vilicus cannot see model calls or token usage.
 
@@ -134,8 +140,8 @@ folder Claude does not trust yet), and a second machine of your network for step
    controllers**. **Resume controllers** continues it. A quick **Pause**, **Resume**, **Pause**
    sends no second Esc (Claude Code's rewind selector doesn't open): none within 2 seconds, nor
    until the controller has left working.
-9. **After the pause's Esc.** An Esc fires no Stop, so the controller shows `◐` until Claude
-   Code's `idle_prompt` arrives (about a minute), then `·`. Still paused, press **Summary now**
+9. **After the pause's Esc.** An Esc fires no Stop, but Claude Code notes it in its transcript:
+   the controller shows `·` within a few seconds. Still paused, press **Summary now**
    on the project: its header shows `1 queued`, and nothing is typed. After **Resume** the
    summary prompt is typed in.
 10. **Summary time.** Set the project's **Summary time** 2 minutes ahead (on a weekday): the

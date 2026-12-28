@@ -23,12 +23,18 @@ use crate::theme::{self, color};
 pub struct TermOutput {
     /// Bytes typed or pasted into the pane, for the session.
     pub input: Vec<u8>,
+    /// `input` is more than mouse motion: the session takes this pane's size.
+    pub takes_size: bool,
     /// The grid (cols, rows) that fits the pane.
     pub pane: (u16, u16),
     /// "Fit to my window" was pressed.
     pub fit: bool,
     pub copied_selection: bool,
+    /// The file path Ctrl+clicked, as the screen shows it.
     pub open_file: Option<String>,
+    /// The file path Ctrl+Shift+clicked, as the screen shows it, and where: its full path is
+    /// to be copied.
+    pub copy_path: Option<(String, Pos2)>,
     pub timing: PaneTiming,
 }
 
@@ -55,6 +61,75 @@ pub fn focus(ctx: &egui::Context) {
 /// which drops the selection as input typed into the pane does.
 pub fn input_sent(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp::<Option<Selection>>(selection_id(), None));
+}
+
+/// How things were when the frame began (see [`before_frame`]).
+#[derive(Clone, Copy, Default)]
+struct Before {
+    /// A dialog, menu or popup was open.
+    covered: bool,
+    /// The keys held; the frame's events say what changes (`Event::ModifiersChanged`).
+    modifiers: egui::Modifiers,
+}
+
+/// Call before each frame, with the state the frame before left (eframe's `raw_input_hook`):
+/// the key or click that closes a menu or dialog does so before the pane is drawn.
+pub fn before_frame(ctx: &egui::Context) {
+    let before = Before {
+        covered: overlay_open(ctx),
+        modifiers: ctx.input(|i| i.modifiers),
+    };
+    ctx.data_mut(|d| d.insert_temp(before_id(), before));
+}
+
+fn before(ctx: &egui::Context) -> Before {
+    ctx.data(|d| d.get_temp(before_id())).unwrap_or_default()
+}
+
+/// egui-winit reports Ctrl+Insert on Windows as Ctrl+C: puts the Insert key before such a copy,
+/// so the pane can tell them apart. `insert_down`: the key is down now.
+#[cfg(any(windows, test))]
+pub fn mark_insert_copies(events: &mut Vec<Event>, insert_down: bool) {
+    let is_insert = |i: usize| {
+        if events[i] != Event::Copy {
+            return false;
+        }
+        // A key released since tells which one it was.
+        let released = events[i..].iter().find_map(|ev| match ev {
+            Event::Key {
+                key: key @ (egui::Key::Insert | egui::Key::C),
+                pressed: false,
+                ..
+            } => Some(*key == egui::Key::Insert),
+            _ => None,
+        });
+        released.unwrap_or(insert_down)
+    };
+    let inserts: Vec<usize> = (0..events.len()).filter(|&i| is_insert(i)).collect();
+    for &i in inserts.iter().rev() {
+        let insert = Event::Key {
+            key: egui::Key::Insert,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        events.insert(i, insert);
+    }
+}
+
+/// Whether a dialog, menu or popup is open, or was when this frame began: what is typed,
+/// pasted or clicked is its, never the session's.
+pub fn covered(ctx: &egui::Context) -> bool {
+    overlay_open(ctx) || before(ctx).covered
+}
+
+fn overlay_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some())
+}
+
+fn before_id() -> Id {
+    pane_id().with("before")
 }
 
 /// Where the pane keeps its [`Selection`].
@@ -84,10 +159,12 @@ pub fn show(
     let pane = pane_grid(inner, cell);
     let mut out = TermOutput {
         input: Vec::new(),
+        takes_size: false,
         pane,
         fit: false,
         copied_selection: false,
         open_file: None,
+        copy_path: None,
         timing: PaneTiming::default(),
     };
 
@@ -162,6 +239,12 @@ pub fn show(
         .flatten();
     let double_click = ui.ctx().options(|o| o.input_options.max_double_click_delay);
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    // A character carries no modifiers: the ones held when it came.
+    let mut mods = before(ui.ctx()).modifiers;
+    // The event before was Ctrl+Insert: the copy after it is the same key press.
+    let mut inserted = false;
+    // Bytes of `out.input` that only report the pointer moving.
+    let mut motion = 0;
     ui.input(|i| {
         let report = |out: &mut Vec<u8>, action, at: (u16, u16), m: &egui::Modifiers| {
             let mods = Mods {
@@ -174,19 +257,25 @@ pub fn show(
             }
         };
         for ev in &i.events {
+            match ev {
+                Event::ModifiersChanged(m) => mods = *m,
+                Event::Key { modifiers, .. } => mods = *modifiers,
+                Event::WindowFocused(false) => mods = Default::default(),
+                _ => {}
+            }
             let file = match ev {
                 Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
                     pressed: true,
                     modifiers,
-                } if hovered && modifiers.ctrl && file_action.is_ok() => grid
+                } if hovered && link_modifier(modifiers) && file_action.is_ok() => grid
                     .pos_at(*pos, false)
                     .and_then(|at| {
                         selected_file(selection.as_ref(), at)
                             .or_else(|| vilicus_term::file_at(screen.vt(), at))
                     })
-                    .map(|l| l.url),
+                    .map(|l| (l.url, *pos, modifiers.shift)),
                 _ => None,
             };
             if let Event::PointerButton {
@@ -226,6 +315,7 @@ pub fn show(
                 } if hovered => ctrl_link(&grid, screen.vt(), *pos, modifiers),
                 _ => None,
             };
+            let after_insert = std::mem::take(&mut inserted);
             // Order matters, first match wins: the Ctrl+link arm comes first, so a Ctrl+press on a
             // link is neither the program's nor a selection's; the selection arms (guarded on
             // `dragging`, or Shift while the program has the mouse) come before the
@@ -251,13 +341,17 @@ pub fn show(
                     ..
                 } if mouse.opened => mouse.opened = false,
                 Event::PointerButton { .. } if file.is_some() => {
-                    let path = file.unwrap();
+                    let (path, at, shift) = file.unwrap();
                     if !last_open
                         .as_ref()
                         .is_some_and(|(p, t)| *p == path && i.time - t <= double_click)
                     {
                         last_open = Some((path.clone(), i.time));
-                        out.open_file = Some(path);
+                        if shift {
+                            out.copy_path = Some((path, at));
+                        } else {
+                            out.open_file = Some(path);
+                        }
                     }
                     mouse.opened = true;
                 }
@@ -357,12 +451,34 @@ pub fn show(
                             Some(b) => MouseAction::Drag(b),
                             None => MouseAction::Move,
                         };
+                        let before = out.input.len();
                         report(&mut out.input, action, cell, &i.modifiers);
+                        motion += out.input.len() - before;
                         mouse.last = at;
                     }
                 }
+                // Copies the selection again and keeps it; never the program's.
+                Event::Key {
+                    key: egui::Key::Insert,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if typing && modifiers.ctrl && !modifiers.shift && !modifiers.alt => {
+                    inserted = true;
+                    copy = selection
+                        .as_ref()
+                        .and_then(|s| s.text.clone())
+                        .map(|text| (text, std::time::Instant::now()));
+                }
+                Event::Copy if after_insert => {}
+                Event::Copy if typing && mods.mac_cmd => {
+                    copy = selection
+                        .as_ref()
+                        .and_then(|s| s.text.clone())
+                        .map(|text| (text, std::time::Instant::now()));
+                }
                 _ if typing && !offline => {
-                    if let Some(bytes) = event_bytes(ev, app_cursor, bracketed) {
+                    if let Some(bytes) = event_bytes(ev, mods, app_cursor, bracketed) {
                         out.input.extend(bytes);
                     }
                 }
@@ -370,6 +486,19 @@ pub fn show(
             }
         }
     });
+    if covered(ui.ctx()) {
+        out.input.clear();
+        mouse.held = None;
+    } else if typing && !offline {
+        // Sent as Ctrl+_ above: egui must not take it as Ctrl+minus too, and zoom out.
+        ui.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Minus,
+            )
+        });
+    }
+    out.takes_size = out.input.len() > motion;
     if !reporting {
         mouse = MouseState::default();
     }
@@ -487,11 +616,11 @@ pub fn show(
     let at = hover_pos.and_then(|p| grid.pos_at(p, false));
     if hovered && let Some(link) = at.and_then(|at| draw_rows.hovered_link(vt, at)) {
         underline_link(&painter, &grid, link, shade(theme::ACCENT));
-        if ui.input(|i| i.modifiers.ctrl) {
+        if ui.input(|i| link_modifier(&i.modifiers)) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     } else if hovered
-        && ui.input(|i| i.modifiers.ctrl)
+        && ui.input(|i| link_modifier(&i.modifiers))
         && let Some(link) = at.and_then(|at| {
             selected_file(selection.as_ref(), at)
                 .or_else(|| draw_rows.hovered_file(vt, at).cloned())
@@ -501,9 +630,12 @@ pub fn show(
         if file_action.is_ok() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        resp.clone().on_hover_text(match file_action {
-            Ok(hint) | Err(hint) => hint,
-        });
+        let hint = match file_action {
+            Ok(_) if ui.input(|i| i.modifiers.shift) => "Copy the full path".to_owned(),
+            Ok(open) => format!("{open}\nWith Shift: copy the full path"),
+            Err(why) => why.to_owned(),
+        };
+        resp.clone().on_hover_text(hint);
     }
 
     out.timing.hover_us = hover.elapsed().as_micros() as u64;
@@ -586,6 +718,8 @@ struct Selection {
     /// Shift was down at the start of the drag. Copy the rows as displayed.
     preserve_rows: bool,
     file_text: Option<String>,
+    /// What was copied when the drag ended.
+    text: Option<String>,
 }
 
 fn selected_file(selection: Option<&Selection>, at: Pos) -> Option<Link> {
@@ -612,6 +746,7 @@ impl Selection {
             dragging: true,
             preserve_rows,
             file_text: None,
+            text: None,
         }
     }
 
@@ -662,7 +797,8 @@ fn finish_selection(
             };
             #[cfg(windows)]
             let text = text.replace('\n', "\r\n");
-            Some(text).filter(|text| !text.is_empty())
+            s.text = Some(text).filter(|text| !text.is_empty());
+            s.text.clone()
         }
         None => {
             *selection = None;
@@ -809,14 +945,18 @@ impl Grid {
     }
 }
 
-/// The link under `pos` when `modifiers` hold Ctrl: what a Ctrl+press opens.
+fn link_modifier(modifiers: &egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command
+}
+
+/// The link under `pos` when `modifiers` hold Ctrl (or Command on macOS): what a click opens.
 fn ctrl_link(
     grid: &Grid,
     vt: &vt100::Screen,
     pos: Pos2,
     modifiers: &egui::Modifiers,
 ) -> Option<Link> {
-    if !modifiers.ctrl {
+    if !link_modifier(modifiers) {
         return None;
     }
     link_at(vt, grid.pos_at(pos, false)?)
@@ -908,6 +1048,9 @@ fn reconnecting(painter: &egui::Painter, pane: Rect) {
 /// character comes as text.
 pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     use egui::Key as K;
+    if m.mac_cmd {
+        return None;
+    }
     let named = match key {
         K::Enter => Key::Enter,
         K::Tab => Key::Tab,
@@ -937,7 +1080,10 @@ pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option
         K::F12 => Key::F(12),
         _ if !m.ctrl || m.alt => return None,
         K::Space => return Some(vec![0]),
-        K::C | K::V | K::X => return None,
+        K::C | K::V | K::X if !cfg!(target_os = "macos") || m.command => return None,
+        // egui has no key for `_` and `^`: it names the key they are on (of a US keyboard).
+        K::Minus if m.shift => return encode_ctrl('_').map(|b| vec![b]),
+        K::Num6 if m.shift => return encode_ctrl('^').map(|b| vec![b]),
         _ => {
             let mut chars = key.symbol_or_name().chars();
             return match (chars.next(), chars.next()) {
@@ -954,13 +1100,23 @@ pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option
     Some(encode_key(named, mods, app_cursor))
 }
 
-/// Bytes an input event sends to the session: text as UTF-8, paste (bracketed if the program
-/// asked for it), Ctrl+C as interrupt, Ctrl+X as 0x18, key presses via [`key_bytes`].
-pub fn event_bytes(ev: &Event, app_cursor: bool, bracketed: bool) -> Option<Vec<u8>> {
+/// Bytes an input event sends to the session: text as UTF-8 (after ESC with Alt in `mods`, the
+/// keys held; Ctrl+Alt is AltGr), paste (bracketed if the program asked for it), Ctrl+C as
+/// interrupt, Ctrl+X as 0x18, key presses via [`key_bytes`].
+pub fn event_bytes(
+    ev: &Event,
+    mods: egui::Modifiers,
+    app_cursor: bool,
+    bracketed: bool,
+) -> Option<Vec<u8>> {
     match ev {
+        Event::Text(text) if mods.alt && !mods.ctrl => Some(format!("\x1b{text}").into_bytes()),
         Event::Text(text) => Some(text.as_bytes().to_vec()),
         Event::Paste(text) => Some(encode_paste(text, bracketed)),
+        Event::Copy | Event::Cut if mods.mac_cmd => None,
         Event::Copy => Some(vec![0x03]),
+        // Shift+Delete on Windows; Ctrl+X comes without Shift.
+        Event::Cut if mods.shift => key_bytes(egui::Key::Delete, mods, app_cursor),
         Event::Cut => Some(vec![0x18]),
         Event::Key {
             key,
@@ -1024,34 +1180,54 @@ mod tests {
     #[test]
     fn text_event_passes_utf8_through() {
         assert_eq!(
-            event_bytes(&Event::Text("✻é🙂".into()), false, false),
+            event_bytes(&Event::Text("✻é🙂".into()), Modifiers::NONE, false, false),
             Some("✻é🙂".as_bytes().to_vec())
         );
     }
 
     #[test]
     fn copy_is_interrupt() {
-        assert_eq!(event_bytes(&Event::Copy, false, false), Some(vec![3]));
+        assert_eq!(
+            event_bytes(&Event::Copy, Modifiers::NONE, false, false),
+            Some(vec![3])
+        );
     }
 
     #[test]
     fn cut_paste_and_keys() {
-        assert_eq!(event_bytes(&Event::Cut, false, false), Some(vec![0x18]));
         assert_eq!(
-            event_bytes(&Event::Paste("a\nb".into()), false, true),
+            event_bytes(&Event::Cut, Modifiers::NONE, false, false),
+            Some(vec![0x18])
+        );
+        assert_eq!(
+            event_bytes(&Event::Paste("a\nb".into()), Modifiers::NONE, false, true),
             Some(b"\x1b[200~a\rb\x1b[201~".to_vec())
         );
         assert_eq!(
-            event_bytes(&key(egui::Key::ArrowUp, Modifiers::NONE, true), true, false),
+            event_bytes(
+                &key(egui::Key::ArrowUp, Modifiers::NONE, true),
+                Modifiers::NONE,
+                true,
+                false
+            ),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
-            event_bytes(&key(egui::Key::Enter, Modifiers::NONE, false), false, false),
+            event_bytes(
+                &key(egui::Key::Enter, Modifiers::NONE, false),
+                Modifiers::NONE,
+                false,
+                false
+            ),
             None
         );
-        assert_eq!(event_bytes(&Event::PointerGone, false, false), None);
+        assert_eq!(
+            event_bytes(&Event::PointerGone, Modifiers::NONE, false, false),
+            None
+        );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn ctrl_v_is_not_a_control_byte() {
         assert_eq!(key_bytes(egui::Key::V, Modifiers::CTRL, false), None);
@@ -1063,8 +1239,35 @@ mod tests {
             key_bytes(egui::Key::D, Modifiers::CTRL, false),
             Some(vec![4])
         );
-        assert_eq!(key_bytes(egui::Key::C, Modifiers::CTRL, false), None);
-        assert_eq!(key_bytes(egui::Key::X, Modifiers::CTRL, false), None);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(key_bytes(egui::Key::C, Modifiers::CTRL, false), None);
+            assert_eq!(key_bytes(egui::Key::X, Modifiers::CTRL, false), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                key_bytes(egui::Key::C, Modifiers::CTRL, false),
+                Some(vec![3])
+            );
+            assert_eq!(
+                key_bytes(egui::Key::V, Modifiers::CTRL, false),
+                Some(vec![0x16])
+            );
+            assert_eq!(
+                key_bytes(egui::Key::X, Modifiers::CTRL, false),
+                Some(vec![0x18])
+            );
+            let cmd = Modifiers {
+                mac_cmd: true,
+                command: true,
+                ..Default::default()
+            };
+            assert_eq!(key_bytes(egui::Key::C, cmd, false), None);
+            assert_eq!(key_bytes(egui::Key::Backspace, cmd, false), None);
+            assert_eq!(event_bytes(&Event::Copy, cmd, false, false), None);
+            assert_eq!(event_bytes(&Event::Cut, cmd, false, false), None);
+        }
         assert_eq!(
             key_bytes(egui::Key::Space, Modifiers::CTRL, false),
             Some(vec![0])
@@ -1085,6 +1288,188 @@ mod tests {
         assert_eq!(
             key_bytes(egui::Key::Escape, Modifiers::NONE, false),
             Some(vec![0x1b])
+        );
+    }
+
+    #[test]
+    fn alt_sends_escape_before_the_character_once() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        let text = |t: &str| Event::Text(t.into());
+        let mods = |m| Event::ModifiersChanged(m);
+        pane_frame(&ctx, &mut screen, vec![]);
+        // egui-winit reports the key and then, unless Ctrl is down, its text.
+        let alt_b = || vec![key(egui::Key::B, Modifiers::ALT, true), text("b")];
+        let mut pressed = vec![mods(Modifiers::ALT)];
+        pressed.extend(alt_b());
+        assert_eq!(pane_frame(&ctx, &mut screen, pressed), b"\x1bb");
+        // Held into the next frames; a character without a key of its own is text only.
+        assert_eq!(pane_frame(&ctx, &mut screen, alt_b()), b"\x1bb");
+        let last = vec![text("é"), mods(Modifiers::NONE), text("é")];
+        assert_eq!(
+            pane_frame(&ctx, &mut screen, last),
+            "\x1béé".as_bytes().to_vec()
+        );
+        assert_eq!(pane_frame(&ctx, &mut screen, vec![text("b")]), b"b");
+        // AltGr is no Alt to winit on some layouts, and Ctrl+Alt on others: the character stays.
+        let altgr = Modifiers::CTRL | Modifiers::ALT;
+        let at = vec![mods(altgr), key(egui::Key::Q, altgr, true), text("@")];
+        assert_eq!(pane_frame(&ctx, &mut screen, at), b"@");
+    }
+
+    #[test]
+    fn ctrl_punctuation_sends_its_control_byte_and_does_not_zoom() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let shifted = ctrl | Modifiers::SHIFT;
+        pane_frame(&ctx, &mut screen, vec![]);
+        // `_` and `^` have no egui key: egui-winit names the key they are on.
+        for (k, m, byte) in [
+            (egui::Key::Slash, ctrl, 0x1f),
+            (egui::Key::Minus, shifted, 0x1f),
+            (egui::Key::Num6, shifted, 0x1e),
+        ] {
+            let got = pane_frame(&ctx, &mut screen, vec![key(k, m, true)]);
+            assert_eq!(got, [byte], "{k:?}");
+        }
+        pane_frame(&ctx, &mut screen, vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+        // Ctrl+minus still zooms.
+        let minus = vec![key(egui::Key::Minus, ctrl, true)];
+        assert!(pane_frame(&ctx, &mut screen, minus).is_empty());
+        pane_frame(&ctx, &mut screen, vec![]);
+        assert!(ctx.zoom_factor() < 1.0);
+    }
+
+    #[test]
+    fn ctrl_insert_copies_the_selection_and_never_interrupts() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"hello world");
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let insert = || key(egui::Key::Insert, ctrl, true);
+        let run = |screen: &mut Screen, events| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let (input, full) = run_pane(&ctx, Id::unique("test"), screen, raw);
+            let copied: String = copies(&full.platform_output.commands).concat();
+            (input, copied)
+        };
+        run(&mut screen, vec![]);
+        // Nothing selected: nothing copied, and no interrupt either.
+        let none = (vec![], String::new());
+        assert_eq!(run(&mut screen, vec![insert(), Event::Copy]), none);
+        run(&mut screen, drag(&ctx, (0, 0), (0, 4), Modifiers::NONE));
+        // Windows reports the key as a copy (see `mark_insert_copies`), Linux as the key.
+        for events in [vec![insert(), Event::Copy], vec![insert()]] {
+            assert_eq!(run(&mut screen, events), (vec![], "hello".to_owned()));
+            assert!(selection(&ctx).is_some(), "the selection stays");
+        }
+        // Ctrl+C is still the program's.
+        assert_eq!(
+            run(&mut screen, vec![Event::Copy]),
+            (vec![3], String::new())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cmd_c_copies_selection_and_cmd_click_opens_links_while_ctrl_c_interrupts() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"hello https://example.com");
+        let cmd = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Default::default()
+        };
+        let run = |screen: &mut Screen, events| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let (input, full) = run_pane(&ctx, Id::unique("mac-test"), screen, raw);
+            let copied: String = copies(&full.platform_output.commands).concat();
+            let opened: Vec<String> = full
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::OpenUrl(o) => Some(o.url.clone()),
+                    _ => None,
+                })
+                .collect();
+            (input, copied, opened)
+        };
+        run(&mut screen, vec![]);
+        run(&mut screen, drag(&ctx, (0, 0), (0, 4), Modifiers::NONE));
+        assert_eq!(
+            run(&mut screen, vec![Event::ModifiersChanged(cmd), Event::Copy]),
+            (vec![], "hello".to_owned(), vec![])
+        );
+        assert!(selection(&ctx).is_some(), "Cmd+C keeps the selection");
+
+        let link_pos = at(&ctx, 0, 8);
+        let (_, _, opened) = run(
+            &mut screen,
+            vec![
+                Event::PointerMoved(link_pos),
+                button(link_pos, true, cmd),
+                button(link_pos, false, cmd),
+            ],
+        );
+        assert_eq!(opened, ["https://example.com"]);
+
+        assert_eq!(
+            run(
+                &mut screen,
+                vec![
+                    Event::ModifiersChanged(Modifiers::CTRL),
+                    key(egui::Key::C, Modifiers::CTRL, true),
+                ]
+            )
+            .0,
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn a_copy_by_insert_is_told_from_ctrl_c() {
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let insert = key(egui::Key::Insert, ctrl, true);
+        let up = |k| key(k, ctrl, false);
+        let marked = |mut events: Vec<Event>, down| {
+            mark_insert_copies(&mut events, down);
+            events
+        };
+        let copy = || vec![Event::Copy];
+        assert_eq!(marked(copy(), false), copy());
+        assert_eq!(marked(copy(), true), [insert.clone(), Event::Copy]);
+        // Released within the same frame: the release says which key it was.
+        let c = vec![Event::Copy, up(egui::Key::C)];
+        assert_eq!(marked(c.clone(), true), c);
+        let quick = vec![Event::Copy, up(egui::Key::Insert), Event::Copy];
+        assert_eq!(
+            marked(quick, false),
+            [insert, Event::Copy, up(egui::Key::Insert), Event::Copy]
+        );
+    }
+
+    #[test]
+    fn shift_delete_is_the_key_not_a_cut() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        pane_frame(&ctx, &mut screen, vec![]);
+        // egui-winit on Windows: Shift+Delete is a cut, as Ctrl+X is.
+        let events = vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut];
+        assert_eq!(pane_frame(&ctx, &mut screen, events), b"\x1b[3;2~");
+        let ctrl = Event::ModifiersChanged(Modifiers::CTRL | Modifiers::COMMAND);
+        assert_eq!(
+            pane_frame(&ctx, &mut screen, vec![ctrl, Event::Cut]),
+            [0x18]
         );
     }
 
@@ -1309,6 +1694,7 @@ mod tests {
         screen: &mut Screen,
         mut raw: egui::RawInput,
     ) -> (Vec<u8>, egui::FullOutput) {
+        before_frame(ctx);
         raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0)));
         let mut input = Vec::new();
         // egui may run more than one pass; only the first one gets the events.
@@ -1326,6 +1712,108 @@ mod tests {
             ..Default::default()
         };
         run_pane(ctx, Id::unique("test"), screen, raw).0
+    }
+
+    /// One frame of a window with a button that opens a menu, and a dialog while `dialog`, beside
+    /// the pane; what the pane collected.
+    fn overlay_frame(
+        ctx: &egui::Context,
+        screen: &mut Screen,
+        dialog: &mut bool,
+        events: Vec<Event>,
+    ) -> Vec<u8> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let mut input = Vec::new();
+        before_frame(ctx);
+        ctx.run_ui(raw, |ui| {
+            egui::Panel::left("side").show(ui, |ui| {
+                let more = ui.place(
+                    Rect::from_min_size(pos2(5.0, 5.0), vec2(40.0, 20.0)),
+                    egui::Button::new("⋯"),
+                );
+                egui::Popup::menu(&more).show(|ui| ui.button("Edit"));
+                if *dialog {
+                    let modal = egui::Modal::new(Id::unique("dialog"))
+                        .show(ui.ctx(), |ui| ui.button("Reset"));
+                    *dialog = !modal.should_close();
+                }
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let key = Id::unique("test");
+                input.extend(show(ui, key, Some(&mut *screen), false, Ok("Open")).input);
+            });
+        })
+        .drop_without_applying_deltas();
+        input
+    }
+
+    #[test]
+    fn nothing_reaches_the_session_while_a_menu_or_dialog_is_open() {
+        let press = |k| key(k, Modifiers::NONE, true);
+        for menu in [true, false] {
+            let ctx = egui::Context::default();
+            let mut screen = Screen::new(80, 24, 0);
+            // The program has the mouse too.
+            screen.process(b"\x1b[?1003h\x1b[?1006h");
+            let mut dialog = false;
+            let mut run =
+                |dialog: &mut bool, events| overlay_frame(&ctx, &mut screen, dialog, events);
+            run(&mut dialog, vec![]);
+            run(&mut dialog, vec![]);
+            assert_eq!(run(&mut dialog, vec![Event::Text("x".into())]), b"x");
+            if menu {
+                for down in [true, false] {
+                    let click = button(pos2(20.0, 15.0), down, Modifiers::NONE);
+                    run(&mut dialog, vec![click]);
+                }
+                assert!(egui::Popup::is_any_open(&ctx));
+            } else {
+                dialog = true;
+            }
+            run(&mut dialog, vec![]);
+            for events in [
+                vec![Event::Text("a".into())],
+                vec![Event::Paste("pasted".into())],
+                vec![press(egui::Key::Enter)],
+                vec![Event::PointerMoved(pos2(500.0, 300.0))],
+                // The key that closes it is not the session's either.
+                vec![press(egui::Key::Escape)],
+            ] {
+                let what = format!("menu {menu}, {events:?}");
+                let got = run(&mut dialog, events);
+                assert!(got.is_empty(), "{what}: {}", sgr(&got));
+            }
+            run(&mut dialog, vec![]);
+            assert!(!dialog && !egui::Popup::is_any_open(&ctx));
+            // Typing goes on without a click.
+            let got = run(&mut dialog, vec![press(egui::Key::Escape)]);
+            assert_eq!(got, b"\x1b", "menu {menu}");
+        }
+    }
+
+    #[test]
+    fn a_click_that_closes_a_menu_is_not_the_programs() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"\x1b[?1000h\x1b[?1006h");
+        let mut run = |events| overlay_frame(&ctx, &mut screen, &mut false, events);
+        run(vec![]);
+        for down in [true, false] {
+            run(vec![button(pos2(20.0, 15.0), down, Modifiers::NONE)]);
+        }
+        let p = pos2(500.0, 300.0);
+        let click = |down| vec![Event::PointerMoved(p), button(p, down, Modifiers::NONE)];
+        for down in [true, false] {
+            let got = run(click(down));
+            assert!(got.is_empty(), "{}", sgr(&got));
+        }
+        assert!(!egui::Popup::is_any_open(&ctx));
+        run(vec![]);
+        assert!(!run(click(true)).is_empty(), "the next click is");
     }
 
     #[test]
@@ -1506,6 +1994,44 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_click_asks_for_a_files_path_and_reaches_nothing_else() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        screen.process(b"\x1b[?1003h\x1b[?1006hedit crates/app/src/main.rs:12 now");
+        pane_run(&ctx, &mut screen, 1.0, vec![]);
+        let (on, off) = (at(&ctx, 0, 8), at(&ctx, 0, 1));
+        let mut click = |time: f64, p: Pos2, m: Modifiers| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+                time: Some(time),
+                events: vec![button(p, true, m), button(p, false, m)],
+                ..Default::default()
+            };
+            let (mut copy, mut open, mut input) = (Vec::new(), Vec::new(), Vec::new());
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let out = show(ui, Id::unique("test"), Some(&mut screen), false, Ok("Open"));
+                copy.extend(out.copy_path);
+                open.extend(out.open_file);
+                input.extend(out.input);
+            });
+            frame.textures_delta.clear();
+            (copy, open, input)
+        };
+        let both = Modifiers::CTRL | Modifiers::SHIFT;
+        let path = "crates/app/src/main.rs".to_owned();
+        assert_eq!(
+            click(2., on, both),
+            (vec![(path.clone(), on)], vec![], vec![])
+        );
+        // The second click of a double click asks nothing more.
+        assert_eq!(click(2.1, on, both), (vec![], vec![], vec![]));
+        // Without Shift it still opens; beside a path nothing is copied.
+        assert_eq!(click(4., on, Modifiers::CTRL), (vec![], vec![path], vec![]));
+        let (copy, open, _) = click(6., off, both);
+        assert!(copy.is_empty() && open.is_empty());
+    }
+
+    #[test]
     fn ctrl_click_opens_a_link_and_reaches_nothing_else() {
         let ctx = egui::Context::default();
         let mut screen = link_screen();
@@ -1626,6 +2152,40 @@ mod tests {
         // …but Shift keeps clicks and the wheel in the pane.
         assert!(pane_frame(&ctx, &mut screen, vec![button(at, true, Modifiers::SHIFT)]).is_empty());
         assert!(pane_frame(&ctx, &mut screen, vec![wheel(1.0, Modifiers::SHIFT)]).is_empty());
+    }
+
+    #[test]
+    fn moving_the_mouse_over_the_pane_does_not_take_the_sessions_size() {
+        let ctx = egui::Context::default();
+        let mut screen = Screen::new(80, 24, 0);
+        // Every move is reported, as Claude Code asks.
+        screen.process(b"\x1b[?1003h\x1b[?1006h");
+        let (a, b) = (Pos2::new(500.0, 300.0), Pos2::new(300.0, 200.0));
+        let mut frame = |events| {
+            let mut got = (false, false);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                let out = show(ui, Id::unique("test"), Some(&mut screen), false, Ok("Open"));
+                got.0 |= !out.input.is_empty();
+                got.1 |= out.takes_size;
+            });
+            full.textures_delta.clear();
+            got
+        };
+        frame(vec![Event::PointerMoved(a)]);
+        assert_eq!(frame(vec![Event::PointerMoved(b)]), (true, false), "hover");
+        let press = button(b, true, Modifiers::NONE);
+        assert_eq!(frame(vec![press]), (true, true), "press");
+        assert_eq!(frame(vec![Event::PointerMoved(a)]), (true, false), "drag");
+        let release = button(a, false, Modifiers::NONE);
+        assert_eq!(frame(vec![release]), (true, true), "release");
+        assert_eq!(frame(vec![wheel(1.0, Modifiers::NONE)]), (true, true));
+        let typed = vec![Event::PointerMoved(b), Event::Text("a".into())];
+        assert_eq!(frame(typed), (true, true), "typing");
     }
 
     #[test]

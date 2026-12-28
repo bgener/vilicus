@@ -70,6 +70,8 @@ pub struct HookEnv {
     pub pipe: Option<String>,
     pub spool: Option<PathBuf>,
     pub diagnostics: Option<PathBuf>,
+    /// The skill file to announce to a Codex session (`skill`).
+    pub skill: Option<PathBuf>,
 }
 
 impl HookEnv {
@@ -82,13 +84,15 @@ impl HookEnv {
         }
     }
 
-    /// Reads `VILICUS_SESSION`, `VILICUS_HOOKS` and `VILICUS_SPOOL`.
+    /// Reads `VILICUS_SESSION`, `VILICUS_HOOKS`, `VILICUS_SPOOL`, `VILICUS_DIAGNOSTICS` and
+    /// `VILICUS_SKILL`.
     pub fn from_env() -> HookEnv {
         HookEnv {
             session: std::env::var("VILICUS_SESSION").ok(),
             pipe: std::env::var("VILICUS_HOOKS").ok(),
             spool: std::env::var_os("VILICUS_SPOOL").map(PathBuf::from),
             diagnostics: std::env::var_os("VILICUS_DIAGNOSTICS").map(PathBuf::from),
+            skill: std::env::var_os(crate::skill::SKILL_VAR).map(PathBuf::from),
         }
     }
 }
@@ -118,6 +122,18 @@ pub fn run_codex_hook(stdin: impl Read + Send + 'static, env: HookEnv) -> serde_
     forward(stdin, env, Duration::from_secs(1), Some(shell)).unwrap_or(neutral)
 }
 
+/// The Codex CLI below `shell`, found from the shell down. Codex runs its hooks through
+/// PowerShell, which doesn't wait for a windowed program: it can be gone before its hook looks,
+/// and then nothing leads from the hook up to Codex.
+fn cli_below(shell: u32) -> Option<(u32, u64)> {
+    let created = process_created(shell)?;
+    // A later process with the shell's id is another one.
+    if created > process_created(std::process::id())? {
+        return None;
+    }
+    codex_process((shell, created))
+}
+
 fn forward(
     stdin: impl Read + Send + 'static,
     env: HookEnv,
@@ -135,7 +151,8 @@ fn forward(
     };
     let mut response = None;
     let (pid, created) = if let Some(shell) = codex_shell {
-        let process = ancestor_process(Some(shell)).or_else(|| {
+        let found = ancestor_process(Some(shell)).or_else(|| cli_below(shell));
+        let process = found.or_else(|| {
             env.trace("codex_process_unresolved", None);
             None
         })?;
@@ -163,13 +180,19 @@ fn forward(
                 })?
                 .into();
         }
-        if event["hook_event_name"] == "SessionStart"
-            && let Some(spool) = &env.spool
-            && let Some(context) = crate::controllers::codex_context(spool, session)
-        {
-            response = Some(serde_json::json!({"hookSpecificOutput": {
-                "hookEventName":"SessionStart", "additionalContext":context
-            }}));
+        if event["hook_event_name"] == "SessionStart" {
+            let role = (env.spool.as_deref())
+                .and_then(|spool| crate::controllers::codex_context(spool, session));
+            let skill = env.skill.as_deref().and_then(crate::skill::announcement);
+            if skill.is_some() {
+                env.trace("skill_announced", None);
+            }
+            let context: Vec<String> = role.into_iter().chain(skill).collect();
+            if !context.is_empty() {
+                response = Some(serde_json::json!({"hookSpecificOutput": {
+                    "hookEventName":"SessionStart", "additionalContext":context.join("\n")
+                }}));
+            }
         }
         process
     } else {
@@ -625,18 +648,51 @@ fn ancestor_process(shell: Option<u32>) -> Option<(u32, u64)> {
 
 #[cfg(unix)]
 fn is_codex(pid: u32) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/exe"))
-        .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "codex"))
+    runs(pid, "codex")
 }
 
 #[cfg(unix)]
-pub(crate) fn codex_process((shell, started): (u32, u64)) -> Option<(u32, u64)> {
+fn runs(pid: u32, name: &str) -> bool {
+    crate::unix::process_exe(pid).is_some_and(|exe| is_program(&exe, name))
+}
+
+/// Whether `exe`, a `/proc/<pid>/exe` link, is program `name`, also when its file was replaced
+/// since the process started.
+#[cfg(any(unix, test))]
+fn is_program(exe: &Path, name: &str) -> bool {
+    let file = exe.file_name().and_then(|file| file.to_str());
+    file.is_some_and(|file| file.strip_suffix(" (deleted)").unwrap_or(file) == name)
+}
+
+/// The Codex CLI that `shell` started, directly or through the npm launcher (node), which stays
+/// its parent unless node can replace itself with it. The hooks report the CLI's own process.
+#[cfg(any(unix, test))]
+fn below_launcher<P: Copy>(
+    shell: P,
+    only_child: impl Fn(P) -> Option<P>,
+    is_node: impl Fn(P) -> bool,
+) -> Option<P> {
+    let child = only_child(shell)?;
+    if is_node(child) {
+        only_child(child)
+    } else {
+        Some(child)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn codex_process(shell: (u32, u64)) -> Option<(u32, u64)> {
+    below_launcher(shell, only_child, |(pid, _)| runs(pid, "node"))
+}
+
+/// The one process that process `shell`, started at `started`, is the parent of.
+#[cfg(unix)]
+fn only_child((shell, started): (u32, u64)) -> Option<(u32, u64)> {
     if !crate::claude::process_running(shell, started) {
         return None;
     }
-    let tasks = std::fs::read_to_string(format!("/proc/{shell}/task/{shell}/children")).ok()?;
-    let mut candidates = tasks.split_whitespace().filter_map(|pid| {
-        let pid = pid.parse().ok()?;
+    let children = crate::unix::child_pids(shell)?;
+    let mut candidates = children.into_iter().filter_map(|pid| {
         let process = crate::unix::process(pid)?;
         if process.parent != shell
             || process.started < started
@@ -672,6 +728,33 @@ mod tests {
         channel::write_frame(&mut a, &sent).await.unwrap();
         let got: Option<HookFrame> = channel::read_frame(&mut b).await.unwrap();
         assert_eq!(got, Some(sent));
+    }
+
+    #[test]
+    fn a_replaced_program_keeps_its_name() {
+        let is = |exe: &str| is_program(Path::new(exe), "codex");
+        assert!(is("/opt/codex/bin/codex"));
+        // What Linux shows once an upgrade replaced the file of a running process.
+        assert!(is("/opt/codex/bin/codex (deleted)"));
+        assert!(!is("/opt/codex/bin/codex-helper"));
+        assert!(!is("/opt/codex (deleted)/bin/node"));
+    }
+
+    #[test]
+    fn codex_is_found_below_its_npm_launcher() {
+        // Process 1 is the shell, 2 what it started, 3 what that started.
+        let find = |processes: u32, node: u32| {
+            below_launcher(
+                1,
+                |pid| (pid < processes).then_some(pid + 1),
+                |pid| pid == node,
+            )
+        };
+        assert_eq!(find(1, 0), None);
+        assert_eq!(find(2, 0), Some(2), "started directly");
+        assert_eq!(find(3, 0), Some(2), "what Codex itself starts is not it");
+        assert_eq!(find(3, 2), Some(3), "below node");
+        assert_eq!(find(2, 2), None, "node has not started it yet");
     }
 
     #[test]

@@ -49,6 +49,17 @@ impl LocalTime {
     pub fn is_weekday(&self) -> bool {
         (1..=5).contains(&self.weekday)
     }
+
+    /// The calendar's minutes from 1970-01-01 00:00 to this time.
+    pub(crate) fn minutes(&self) -> i64 {
+        let days = days_from_civil(self.year.into(), self.month.into(), self.day.into());
+        (days * 24 + i64::from(self.hour)) * 60 + i64::from(self.minute)
+    }
+
+    /// The time that many [`LocalTime::minutes`] in.
+    pub(crate) fn at_minute(minutes: i64) -> LocalTime {
+        utc(u64::try_from(minutes).unwrap_or(0) * 60_000)
+    }
 }
 
 /// The system's clock, in the time zone Windows is set to.
@@ -175,7 +186,6 @@ fn weekday(days: i64) -> u8 {
 }
 
 /// Days from 1970-01-01 to the civil date (proleptic Gregorian).
-#[cfg_attr(not(windows), allow(dead_code))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -183,6 +193,26 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// The unix milliseconds of a UTC time written as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub(crate) fn parse_utc(text: &str) -> Option<u64> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let (time, millis) = time.split_once('.').unwrap_or((time, "0"));
+    let three = |text: &str, by: char| {
+        let mut parts = text.split(by).map(|part| part.parse::<u16>().ok());
+        let all = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(all)
+    };
+    let (year, month, day) = three(date, '-')?;
+    let (hour, minute, second) = three(time, ':')?;
+    let millis: u16 = millis.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || millis > 999 {
+        return None;
+    }
+    let days = days_from_civil(year.into(), month.into(), day.into());
+    let minutes = (days * 24 + i64::from(hour)) * 60 + i64::from(minute);
+    u64::try_from((minutes * 60 + i64::from(second)) * 1000 + i64::from(millis)).ok()
 }
 
 #[cfg(unix)]
@@ -230,6 +260,26 @@ mod tests {
             (saturday.weekday, saturday.stamp()),
             (6, "2026-12-05 09:00".into())
         );
+    }
+
+    #[test]
+    fn a_written_utc_time_is_read_back() {
+        assert_eq!(parse_utc("2026-11-30T09:00:00.000Z"), Some(MONDAY_9));
+        assert_eq!(
+            parse_utc("2026-11-30T09:01:02.345Z"),
+            Some(MONDAY_9 + 62_345)
+        );
+        assert_eq!(parse_utc("2026-11-30T09:00:00Z"), Some(MONDAY_9));
+        for bad in [
+            "",
+            "Z",
+            "2026-11-30",
+            "2026-13-30T09:00:00Z",
+            "2026-11-30T09:00Z",
+            "2026-11-30T09:00:00+01:00",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
     }
 
     #[test]

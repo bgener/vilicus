@@ -21,7 +21,7 @@ use std::{
 
 use vilicus_build::{Arch, sha256_file};
 use vilicus_release::{
-    FileEntry, Keys, LINUX, MANIFEST_FORMAT, Manifest, SecretKey, WINDOWS, sign, verify,
+    FileEntry, Keys, LINUX, MACOS, MANIFEST_FORMAT, Manifest, SecretKey, WINDOWS, sign, verify,
 };
 
 const USAGE: &str = "usage:
@@ -243,6 +243,7 @@ fn parse_spec(spec: &str) -> Result<(&'static str, Arch, PathBuf), String> {
     let os = match os {
         WINDOWS => WINDOWS,
         LINUX => LINUX,
+        MACOS => MACOS,
         _ => return Err(format!("unknown operating system \"{os}\"")),
     };
     let arch = Arch::parse(arch).ok_or_else(|| format!("unknown processor type \"{arch}\""))?;
@@ -258,7 +259,7 @@ fn measure(path: &Path) -> Result<(u64, String), String> {
 }
 
 /// The entry for one file, after checking its stamp says build `build`, published, and (for
-/// Windows) the processor type its name claims.
+/// Windows and macOS) the processor type its name claims.
 fn file_entry(spec: &str, build: &str) -> Result<FileEntry, String> {
     let (os, arch, path) = parse_spec(spec)?;
     let info = vilicus_build::read_file(&path)
@@ -275,6 +276,13 @@ fn file_entry(spec: &str, build: &str) -> Result<FileEntry, String> {
     }
     if !stamp.published {
         return Err(format!("{} is not a published build", path.display()));
+    }
+    if os == MACOS && vilicus_build::macho_arch(&path).map_err(|e| e.to_string())? != Some(arch) {
+        return Err(format!(
+            "{} is not a macOS {} executable",
+            path.display(),
+            arch.as_str()
+        ));
     }
     if os == WINDOWS && info.arch != Some(arch) {
         return Err(format!(

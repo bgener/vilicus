@@ -965,6 +965,11 @@ fn a_switched_on_controller_starts_in_its_project() {
         "{args:?}"
     );
     assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"));
+    let plugin = PathBuf::from(after("--plugin-dir").expect("the skill"));
+    assert!(plugin.ends_with("claude/skills/project"), "{plugin:?}");
+    let skill = plugin.join("skills/using-vilicus-mcp/SKILL.md");
+    let skill = std::fs::read_to_string(skill).unwrap();
+    assert!(skill.contains("# Vilicus MCP tools for a project controller"));
 
     let prompt = std::fs::read_to_string(&md).unwrap();
     let user = format!("## Your instructions from the user\n\n{instructions}");
@@ -997,6 +1002,9 @@ fn root_schedules_and_feed_replies_reach_codex_after_a_completed_turn() {
         let exe = cfg.dir.with_file_name("codex.exe");
         std::fs::copy(FAKE, &exe).unwrap();
         cfg.codex_exe = exe.display().to_string();
+        // Codex's arguments are read by Windows' rules, which know only double quotes.
+        let log = cfg.dir.with_file_name("controller.log");
+        cfg.controller_args = format!("--fake-log \"{}\"", log.display());
     });
     let mut settings = acme(true, "");
     settings.project = None;
@@ -1025,6 +1033,19 @@ fn root_schedules_and_feed_replies_reach_codex_after_a_completed_turn() {
             },
         );
     }
+    // Its start hook gives it its role and names the root's skill, in one context.
+    let answer: serde_json::Value = serde_json::from_str(&logged(&rig.log, "start: ")[0]).unwrap();
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let (role, skill) = context.split_once("## Vilicus skill").expect("the skill");
+    assert!(role.starts_with("You are the root controller"), "{role}");
+    let file = skill.split_once("(file: ").unwrap().1.trim_end();
+    let file = PathBuf::from(file.strip_suffix(')').unwrap());
+    assert!(file.starts_with(rig.dir.path()), "{file:?}");
+    let skill = std::fs::read_to_string(file).unwrap();
+    assert!(skill.contains("# Vilicus MCP tools for the root controller"));
+
     let history = rig.hub.turns(None, Some(controller), None);
     let turns = &history[0].turns;
     assert_eq!(turns.len(), 2);

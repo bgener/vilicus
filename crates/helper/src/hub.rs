@@ -18,7 +18,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, broadcast, oneshot, watch};
 use uuid::Uuid;
 use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo,
-    ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo,
+    ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo, MemberInfo,
     MessageFrom, NeedsYouNote, NewEntry, PeerMsg, ProjectInfo, SessionInfo, SessionStatus,
     SessionTurns,
 };
@@ -301,8 +301,6 @@ pub struct Hub {
 const FAILURES_KEPT: usize = 64;
 /// Why a reply to Vilicus's own "needs you" is refused: no one would read it.
 const VILICUS_ENTRY: &str = "Open the session to answer";
-/// Why a project whose controller is on here isn't renamed.
-const RENAME_REFUSED: &str = "Turn its controller off first";
 
 impl Hub {
     /// Starts serving the session hosts (`cfg.hosts`), and with `cfg.claude` the hook pipe,
@@ -402,10 +400,13 @@ impl Hub {
             settled: AtomicBool::new(false),
             _pruning: pruning,
         });
-        hub.start_claude();
-        // Vilicus's own "needs you" about sessions that moved on while no background part ran
-        // (their records changed at load, without effects).
+        // What the hooks spooled while no background part ran led to, before any newer one.
         let claude = hub.claude.as_ref();
+        for (id, applied) in claude.map(Claude::take_replayed).unwrap_or_default() {
+            hub.on_applied(id, &applied);
+        }
+        hub.start_claude();
+        // Vilicus's own "needs you" about sessions that moved on otherwise.
         (hub.feed).close_stale(hub.now(), |id| claude.is_some_and(|c| c.needs_you(id)));
         feed::spawn_pruning(Arc::downgrade(&hub), prune_stop);
         let weak = Arc::downgrade(&hub);
@@ -814,6 +815,10 @@ impl Hub {
         paused: bool,
     ) -> Result<Uuid, String> {
         let claude = self.claude.as_ref().ok_or_else(|| not_running(id))?;
+        let text = match from {
+            MessageFrom::You { .. } => text,
+            _ => from.quote_tags(&text),
+        };
         let queued = claude.queue(id, from, text, sender, paused, now_ms())?;
         self.notify();
         Ok(queued)
@@ -1136,6 +1141,7 @@ impl Hub {
         *self.workspace.lock().unwrap() = crate::workspace::Workspace::load(None);
         self.hosts.shutdown();
         self.disconnect_all();
+        crate::telemetry::shutdown();
     }
 
     /// How long since a client last typed into a session (since the hub started, if none has).
@@ -1440,6 +1446,67 @@ impl Hub {
         true
     }
 
+    /// Takes on the network this machine was let into (`NetworkState::adopt`), saved first: if
+    /// that fails, nothing changes and the error comes back (a network that isn't saved would be
+    /// gone at the next start, and `was_member` with it). Blocking.
+    pub(crate) fn adopt_network(
+        &self,
+        network_id: Uuid,
+        key: NetworkKey,
+        members: &[MemberInfo],
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.network.lock().unwrap();
+            let state = guard.as_mut().ok_or("this machine has no network")?;
+            let mut next = state.clone();
+            next.adopt(network_id, key, members);
+            self.save_network(&next)?;
+            *state = next;
+        }
+        self.network_changed.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// Writes the membership file with `was_member` set, before the key is given to a machine
+    /// that is let in: whatever happens next, a restart never takes this machine for one that
+    /// never had another member. Why not, if it can't: then the key must not go out. In memory
+    /// nothing changes: the next change made there writes the file as it is (see also
+    /// `save_network_as_is`). Blocking.
+    pub(crate) fn save_as_member(&self) -> Result<(), String> {
+        let guard = self.network.lock().unwrap();
+        let mut next = guard.clone().ok_or("this machine has no network")?;
+        next.was_member = true;
+        self.save_network(&next)
+    }
+
+    /// Writes the membership file as the membership is now (a machine let in didn't take the
+    /// network after `save_as_member`). A failure is only logged: the file then says this machine
+    /// had a member, which refuses more, never less. Blocking.
+    pub(crate) fn save_network_as_is(&self) {
+        let guard = self.network.lock().unwrap();
+        if let Some(state) = guard.as_ref() {
+            let _ = self.save_network(state);
+        }
+    }
+
+    /// Saves `state`, under the network lock; refused while a Reset switches networks (the file
+    /// holds the new one already).
+    fn save_network(&self, state: &NetworkState) -> Result<(), String> {
+        let Some(cfg) = &self.cfg.network else {
+            return Err("this machine has no network".to_owned());
+        };
+        if self.saves_held.load(Ordering::Relaxed) {
+            return Err("this machine is leaving its network".to_owned());
+        }
+        crate::network::save(&cfg.file, state).map_err(|e| {
+            log::line(format!(
+                "can't save the network file {}: {e}",
+                cfg.file.display()
+            ));
+            format!("can't save the network ({e})")
+        })
+    }
+
     pub(crate) fn update_config(&self) -> Option<&UpdateConfig> {
         self.cfg.update.as_ref()
     }
@@ -1488,9 +1555,10 @@ impl Hub {
 
     /// Creates or updates a project (see [`Projects::set`]) and returns it as stored. With
     /// `previous_name`, this helper's sessions labelled with that project take the stored
-    /// name, as do the Claude records of closed ones. A project whose controller is on here
-    /// isn't renamed (its settings, claim and session would keep the old name): its controller
-    /// is turned off first. Blocking: reads and writes `projects.toml`.
+    /// name, as do the Claude records of closed ones and its controller's settings
+    /// ([`Controllers::rename`]). A project whose controller is on here isn't renamed (its
+    /// claim and session would keep the old name): its controller is turned off first.
+    /// Blocking: reads and writes `projects.toml` and `controllers.toml`.
     pub fn set_project(
         &self,
         mut p: ProjectInfo,
@@ -1510,18 +1578,18 @@ impl Hub {
         description: Option<String>,
         missing: MissingFolder,
     ) -> Result<ProjectInfo, SetError> {
-        let renamed = previous_name
-            .as_deref()
-            .map(key)
-            .filter(|k| *k != key(&p.name));
-        if let Some(previous) = renamed {
-            let on = (self.controllers.list().into_iter()).any(|c| {
-                c.settings.on && c.settings.project.as_deref().map(key).as_ref() == Some(&previous)
-            });
-            if on {
-                return Err(SetError::Refused(RENAME_REFUSED.into()));
-            }
+        p.name = check_name("Project", &p.name).map_err(SetError::Refused)?;
+        // With the name unchanged, `controllers.toml` isn't touched, whatever its state.
+        let renamed = (previous_name.as_deref())
+            .filter(|previous| previous.trim() != p.name)
+            .map(key);
+        if let Some(previous) = &renamed {
+            // Before the folder is created; `rename` checks again.
+            (self.controllers)
+                .check_rename(previous, &p.name)
+                .map_err(SetError::Refused)?;
         }
+        let me = self.machine_id().unwrap_or_default();
         let mut projects = self.projects.lock().unwrap();
         p.description = description.unwrap_or_else(|| {
             previous_name
@@ -1530,7 +1598,29 @@ impl Hub {
                 .map(|existing| existing.description)
                 .unwrap_or_default()
         });
-        let stored = projects.store(p, previous_name.as_deref(), missing)?;
+        // The controller's settings first: they are put back if `projects.toml` can't be saved.
+        let new_key = key(&p.name);
+        let mut moved = None;
+        let stored = projects
+            .store_with(p, previous_name.as_deref(), missing, |stored| {
+                if let Some(previous) = &renamed {
+                    moved = self.controllers.rename(previous, &stored.name, me)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                let undone = match &moved {
+                    Some(before) => self.controllers.rename(&new_key, before, me),
+                    None => return e,
+                };
+                let Err(why) = undone else { return e };
+                let e = format!(
+                    "{}. Its controller's settings are under the new name now: {why}",
+                    e.into_message()
+                );
+                log::line(format!("a project was renamed only in part: {e}"));
+                SetError::Refused(e)
+            })?;
         if let Some(previous) = previous_name.as_deref().map(key) {
             // The hosts keep the new labels for the next background part.
             for session in self.hosts.all() {
@@ -1675,7 +1765,7 @@ impl Hub {
         let refused = |why: String| anyhow::Error::new(Refused(why));
         // Settled before direnv runs, which may take long.
         let claude = match claude {
-            Some(spawn) => {
+            Some(mut spawn) => {
                 let Some(sessions) = &self.claude else {
                     let host = self.hostname();
                     return Err(refused(format!(
@@ -1702,17 +1792,23 @@ impl Hub {
                     crate::claude::first_prompt_from(role, project.as_deref(), from, this_computer)
                         .map_err(refused)?;
                 }
+                if let Some(from) = &spawn.from
+                    && !matches!(from, MessageFrom::You { .. })
+                {
+                    spawn.prompt = spawn.prompt.map(|text| from.quote_tags(&text));
+                }
                 Some((sessions, spawn))
             }
             None => None,
         };
         let mut start = match project {
-            // Only Vilicus's own controllers may take the controllers' task names.
+            // Only Vilicus's own controllers may take the controllers' task names; a restored
+            // session's may read as one only since names are cleaned.
             Some(name) => self
                 .project_start(
                     &name,
                     task,
-                    matches!(role, ClaudeRole::Controller | ClaudeRole::Root),
+                    matches!(role, ClaudeRole::Controller | ClaudeRole::Root) || restore.is_some(),
                 )
                 .map_err(refused)?,
             // The root controller (`Root controller`, in its own folder) is in no project.
@@ -1791,6 +1887,25 @@ impl Hub {
                         provider,
                         id,
                     )?);
+                }
+                // Only the sessions that have the MCP tools: controllers and project workers.
+                if role != ClaudeRole::Worker || start.project.is_some() {
+                    match crate::skill::prepare(&sessions.cfg.dir, role) {
+                        // First: options that take several values may follow.
+                        Ok(Some(skill)) if provider == AgentProvider::Claude => {
+                            let plugin = skill.plugin.to_string_lossy().into_owned();
+                            extras.splice(0..0, ["--plugin-dir".to_owned(), plugin]);
+                        }
+                        Ok(Some(skill)) => env.push((
+                            crate::skill::SKILL_VAR.into(),
+                            Some(skill.file.to_string_lossy().into_owned()),
+                        )),
+                        Ok(None) => {}
+                        // The agent works without it.
+                        Err(e) => log::line(format!(
+                            "can't write the Vilicus skill, the session starts without it: {e}"
+                        )),
+                    }
                 }
                 if let Some(conversation) = resume {
                     extras.push(
@@ -1999,13 +2114,11 @@ impl Hub {
 
     /// Applies a hook event to its session's record (see [`Claude::apply`]); `None` when it
     /// can't be taken (no Claude sessions here, or they stopped).
-    fn apply_hook(&self, frame: &HookFrame) -> Option<Vec<(Uuid, Applied)>> {
+    pub(crate) fn apply_hook(&self, frame: &HookFrame) -> Option<Vec<(Uuid, Applied)>> {
         let claude = self.claude.as_ref()?;
-        let span = crate::telemetry::Operation::Hook(frame.session, frame.frame).enter();
         let changes = claude.apply(frame, now_ms())?;
-        crate::telemetry::annotate_agent(&span, claude, frame.session);
         for (id, applied) in &changes {
-            self.on_claude(*id, &applied.effects);
+            self.on_applied(*id, applied);
         }
         Some(changes)
     }
@@ -2048,7 +2161,7 @@ impl Hub {
             }
         }
         for (id, applied) in changes {
-            self.on_claude(id, &applied.effects);
+            self.on_applied(id, &applied);
             if let Some((pid, created)) = applied.watch {
                 self.watch_claude(id, pid, created);
             }
@@ -2067,6 +2180,14 @@ impl Hub {
         }
     }
 
+    fn on_applied(&self, id: Uuid, applied: &Applied) {
+        let _parent = applied
+            .hook
+            .as_ref()
+            .map(|hook| hook.context.clone().attach());
+        self.on_effects(id, &applied.effects, applied.hook.as_ref());
+    }
+
     /// What follows a change of session `id`'s Claude record (never under the records' lock):
     /// windows hear of it, and Vilicus posts to the feed. A session stuck at start or waiting
     /// on a question gets Vilicus's "needs you" (in place of its earlier open one), closed once
@@ -2074,6 +2195,10 @@ impl Hub {
     /// gets a problem entry. A controller that took a message other than the user's while
     /// paused is interrupted.
     pub(crate) fn on_claude(&self, id: Uuid, effects: &[Effect]) {
+        self.on_effects(id, effects, None);
+    }
+
+    fn on_effects(&self, id: Uuid, effects: &[Effect], hook: Option<&crate::telemetry::HookTrace>) {
         if effects.contains(&Effect::Changed) {
             self.notify();
         }
@@ -2099,9 +2224,12 @@ impl Hub {
                 Effect::Failed(message, reason) => Some(Operation::Failed(id, message.id, *reason)),
                 _ => None,
             };
-            if let Some(operation) = operation {
-                let span = operation.enter();
-                crate::telemetry::annotate_agent(&span, claude, id);
+            if let Some(_span) = operation.and_then(Operation::enter) {
+                if let Some(hook) = hook {
+                    hook.annotate_effect(effect);
+                } else if let Some((agent, conversation)) = claude.telemetry_agent(id) {
+                    crate::telemetry::annotate_agent(agent, conversation);
+                }
             }
             match effect {
                 Effect::Failed(message, reason) => self.on_failed(id, message.clone(), *reason),
@@ -2266,7 +2394,7 @@ fn inherited_state(
             format!("{what}: {stderr}")
         }
     };
-    direnv.revert(base).map_err(|e| match e {
+    let mut undo = direnv.revert(base).map_err(|e| match e {
         DirenvError::NotInstalled => format!("direnv isn't installed on {machine}"),
         // `revert` reads no output as nothing to undo, and accepts any changes.
         DirenvError::NoEnvrc => "direnv printed nothing".into(),
@@ -2279,7 +2407,11 @@ fn inherited_state(
             ),
             stderr,
         ),
-    })
+    })?;
+    // The undo map can restore a header removed from base_env. Only filter the
+    // inherited changes, before a destination project adds its own settings.
+    undo.retain(|(name, _)| !crate::child_env::is_private(name));
+    Ok(undo)
 }
 
 /// Publisher thread: rebuilds the session list after changes and publishes it if it differs,
@@ -2929,6 +3061,52 @@ mod tests {
         assert!(rx.borrow_and_update().is_empty());
     }
 
+    #[test]
+    fn inherited_undo_cannot_restore_helper_headers() {
+        const TEST: &str = "hub::tests::inherited_undo_cannot_restore_helper_headers";
+        if std::env::var_os("VILICUS_TEST_UNDO").is_none() {
+            assert!(
+                crate::telemetry::otel::test_command(TEST)
+                    .env("VILICUS_TEST_UNDO", "1")
+                    .env("VILICUS_OTEL", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"DIRENV_DIFF":null,"OTEL_EXPORTER_OTLP_HEADERS":"outside","otel_exporter_otlp_traces_headers":"","OTEL_SERVICE_NAME":"agent"}"#;
+        #[cfg(windows)]
+        let program = fake_direnv(dir.path(), &format!("echo {reply}\r\n"));
+        #[cfg(unix)]
+        let program = {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.path().join("direnv");
+            fs::write(&file, format!("#!/bin/sh\necho '{reply}'\n")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+            file
+        };
+        let mut env = base_env();
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case("DIRENV_DIFF"));
+        env.push(("DIRENV_DIFF".into(), "loaded".into()));
+        let undo = inherited_state(
+            &Direnv {
+                program,
+                ..Default::default()
+            },
+            "test",
+            &env,
+        )
+        .unwrap();
+        apply(&mut env, &undo);
+        assert!(!env.iter().any(|(k, _)| crate::child_env::is_private(k)));
+        assert!(env.contains(&("OTEL_SERVICE_NAME".into(), "agent".into())));
+        let key = "OTEL_EXPORTER_OTLP_HEADERS";
+        apply(&mut env, &vec![(key.into(), Some("project".into()))]);
+        assert!(env.contains(&(key.into(), "project".into())));
+    }
+
     #[cfg(windows)]
     #[test]
     fn inherited_direnv_state_is_undone_only_when_there_is_one() {
@@ -3143,6 +3321,7 @@ mod tests {
                 session: Some(id.to_string()),
                 pipe: Some(cfg.hooks_pipe.clone()),
                 spool: Some(cfg.spool_dir()),
+                ..HookEnv::default()
             };
             run_hook(
                 Cursor::new(event.as_bytes().to_vec()),

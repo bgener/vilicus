@@ -10,7 +10,7 @@
 //! ([`claude_command`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -459,6 +459,7 @@ pub(crate) enum Sender {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct TaskRepeat {
+    /// The session of the project's controller that set it or last sent it.
     controller: Uuid,
     minutes: u32,
     text: String,
@@ -526,12 +527,18 @@ pub(crate) struct Record {
     /// Frame ids already applied, newest last.
     #[serde(default)]
     pub applied: Vec<Uuid>,
-    /// When a window last typed into the session; memory only.
+    /// Last window input in Unix milliseconds, saved at handover for a live Claude hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_input_at: Option<u64>,
+    /// Use the monotonic clock while the helper runs.
     #[serde(skip)]
     pub window_input: Option<Instant>,
     /// Throttle rollout reads when Codex has an idle composer and an outstanding turn.
     #[serde(skip)]
     last_rollout_check: Option<Instant>,
+    /// Throttle transcript reads while a Claude turn is open.
+    #[serde(skip)]
+    last_transcript_check: Option<Instant>,
 }
 
 impl Record {
@@ -572,8 +579,10 @@ impl Record {
             delivering: None,
             unconfirmed_draft: false,
             applied: Vec::new(),
+            window_input_at: None,
             window_input: None,
             last_rollout_check: None,
+            last_transcript_check: None,
         }
     }
 
@@ -597,7 +606,7 @@ impl Record {
             HookEvent::SessionStart {
                 claude_session,
                 transcript,
-                ..
+                source,
             } => {
                 if self.provider == AgentProvider::Codex
                     && !self.claude_session.is_empty()
@@ -613,10 +622,19 @@ impl Record {
                 }
                 changed |= self.stuck;
                 self.stuck = false;
-                changed |= self.set_state(ClaudeState::Idle, &mut fx);
+                // Claude Code compacts by itself in the middle of a turn, which then goes on.
+                // A turn that is only `/compact` ends here.
+                let mid_turn = source == "compact"
+                    && matches!(self.state, ClaudeState::Working | ClaudeState::Waiting)
+                    && (self.turns.last()).is_none_or(|t| !t.prompt.starts_with("/compact"));
+                if !mid_turn {
+                    changed |= self.set_state(ClaudeState::Idle, &mut fx);
+                }
             }
             HookEvent::UserPromptSubmit { prompt } => {
-                let held_draft = std::mem::take(&mut self.unconfirmed_draft);
+                let leaves_composer = self.leaves_composer(prompt, now);
+                let held_draft = self.unconfirmed_draft;
+                self.unconfirmed_draft &= leaves_composer;
                 let welcome = self
                     .launch_welcome
                     .take()
@@ -639,7 +657,10 @@ impl Record {
                         fx.push(Effect::Failed(d.message, FailReason::UnexpectedSubmit));
                     }
                 }
-                let from = match welcome.or_else(|| self.delivering.take().map(|d| d.message)) {
+                let from = match welcome.or_else(|| {
+                    let submitted = self.delivering.take_if(|_| !leaves_composer);
+                    submitted.map(|d| d.message)
+                }) {
                     Some(message)
                         if self.provider == AgentProvider::Claude
                             && !claude_prompt_matches(&message, prompt) =>
@@ -652,7 +673,10 @@ impl Record {
                         fx.push(Effect::Delivered(message));
                         from
                     }
-                    None if truncated || held_draft && self.provider == AgentProvider::Claude => {
+                    None if truncated
+                        || self.provider == AgentProvider::Claude
+                            && (held_draft || self.delivering.is_some()) =>
+                    {
                         MessageFrom::Unknown
                     }
                     None => MessageFrom::You { about: None },
@@ -726,9 +750,10 @@ impl Record {
                 }
                 _ => {}
             },
-            // `/clear`: the SessionStart that follows revives the record, so the queue and the
-            // message in flight are kept for it (should Claude really end, `end` fails them).
-            HookEvent::SessionEnd { reason } if reason == "clear" => {
+            // `/clear`, and `/resume` switching to another conversation: the SessionStart that
+            // follows revives the record, so the queue and the message in flight are kept for
+            // it (should Claude really end, `end` fails them).
+            HookEvent::SessionEnd { reason } if matches!(reason.as_str(), "clear" | "resume") => {
                 changed = self.set_state(ClaudeState::Ended, &mut fx);
                 self.stuck = false;
                 if changed {
@@ -775,6 +800,21 @@ impl Record {
         let fx = self.end_effects();
         let changed = !fx.is_empty();
         self.finish(changed, now, fx)
+    }
+
+    /// Whether Claude Code submitted `prompt` itself, so that a message typed into its composer
+    /// is still there: a background task's report, or (whatever the prompt) while the message
+    /// waits for its Enter and no window typed since.
+    fn leaves_composer(&self, prompt: &str, now: u64) -> bool {
+        if self.provider != AgentProvider::Claude {
+            return false;
+        }
+        let staged = match &self.delivering {
+            Some(d) if claude_prompt_matches(&d.message, prompt) => return false,
+            Some(d) => !d.enter_sent && !typed_since(self.window_input, d.typed_at, now),
+            None => false,
+        };
+        staged || prompt.trim_start().starts_with("<task-notification>")
     }
 
     fn delivery_info(&self) -> Option<DeliveryInfo> {
@@ -837,7 +877,8 @@ impl Record {
     ///   `/clear` has it `Ended`). While `paused`, the Enter of a message other than the
     ///   user's is held, and its clock stands still: it waits out the pause whole, its paste in
     ///   the input box, and nothing else is pasted behind it (a failure would leave the paste
-    ///   there for the next message to join).
+    ///   there for the next message to join). The same while Claude is in a turn it started
+    ///   itself after the paste.
     /// - Otherwise the next message is typed if it may go (see `may_type`). The user's replies
     ///   go first, including during a pause. It is taken, with the Vilicus messages right after a
     ///   Vilicus head joined to it (see `take`), and in flight from now.
@@ -856,9 +897,13 @@ impl Record {
         }
         if let Some(delivering) = &mut self.delivering {
             // Pasted just before a pause: nothing but the user's own is submitted while paused.
-            let held = paused
-                && !delivering.enter_sent
-                && !matches!(delivering.message.from, MessageFrom::You { .. });
+            // Just before Claude Code started a turn itself: an Enter would go into that turn, or
+            // answer its question.
+            let own_turn = self.provider == AgentProvider::Claude
+                && matches!(self.state, ClaudeState::Working | ClaudeState::Waiting);
+            let held = !delivering.enter_sent
+                && (own_turn
+                    || paused && !matches!(delivering.message.from, MessageFrom::You { .. }));
             match (held, delivering.held_since) {
                 (true, None) => delivering.held_since = Some(now),
                 (false, Some(since)) => {
@@ -869,11 +914,8 @@ impl Record {
             }
             // Overdue (also after a long restart: no late Enter then); never while held.
             let overdue = !held && now >= delivering.confirm_due(cfg);
-            // `window_input` is an `Instant`: its time on `now`'s clock.
-            let typed_over = !delivering.enter_sent
-                && (self.window_input).is_some_and(|at| {
-                    now.saturating_sub(millis(at.elapsed())) >= delivering.typed_at
-                });
+            let typed_over =
+                !delivering.enter_sent && typed_since(self.window_input, delivering.typed_at, now);
             if overdue || typed_over {
                 let why = if typed_over {
                     FailReason::YouTyped
@@ -946,7 +988,9 @@ impl Record {
                 .is_none_or(|at| at.elapsed() >= cfg.hold_after_input)
     }
 
-    /// Called only when the worker can take a paste immediately. Missed intervals coalesce.
+    /// Called only when the worker can take a paste immediately. Missed intervals coalesce. The
+    /// repeat belongs to the project's controller, whichever session (`active`) that is now: a
+    /// controller that started anew takes over its workers' repeats. With none, nothing is sent.
     fn repeat_if_due(&mut self, now: u64, active: &HashMap<Uuid, String>) {
         let Some(repeat) = &mut self.repeat else {
             return;
@@ -954,22 +998,20 @@ impl Record {
         if now < repeat.next_at || self.delivering.is_some() || !self.queue.is_empty() {
             return;
         }
-        let Some(project) = active.get(&repeat.controller) else {
+        let Some(own) = self.project.as_deref().map(key) else {
             return;
         };
-        if !self
-            .project
-            .as_deref()
-            .is_some_and(|p| key(p) == key(project))
-        {
+        let Some((&controller, project)) = active.iter().find(|(_, p)| key(p) == own) else {
             return;
-        }
+        };
+        repeat.controller = controller;
+        let from = MessageFrom::Controller {
+            project: project.clone(),
+        };
         self.queue.push(Queued {
             id: Uuid::new_v4(),
-            from: MessageFrom::Controller {
-                project: project.clone(),
-            },
-            text: repeat.text.clone(),
+            text: from.quote_tags(&repeat.text),
+            from,
             at: now,
             retried: false,
         });
@@ -1270,6 +1312,11 @@ fn clean_prompt(message: &Queued) -> String {
 /// The trailing whitespace Claude Code was observed to drop from a submitted prompt.
 const SUBMIT_TRIMMED: [char; 3] = [' ', '\t', '\n'];
 
+/// Whether a window typed since `since`; `input` is an `Instant`: its time on `now`'s clock.
+fn typed_since(input: Option<Instant>, since: u64, now: u64) -> bool {
+    input.is_some_and(|at| now.saturating_sub(millis(at.elapsed())) >= since)
+}
+
 /// Whether Claude submitted exactly `message`: as typed, as typed without the spaces, tabs and
 /// line breaks at its very end (Claude Code 2.1.345 was seen trimming those off the end of the
 /// whole prompt, nothing else; other whitespace is not assumed), or as Claude Code shows a large
@@ -1546,7 +1593,9 @@ pub(crate) struct ControllerRecord {
 }
 
 /// What applying a hook event asks of the caller.
+#[derive(Default)]
 pub(crate) struct Applied {
+    pub hook: Option<crate::telemetry::HookTrace>,
     pub effects: Vec<Effect>,
     /// A `claude` process (pid, creation time) to watch: the session's, newly known.
     pub watch: Option<(u32, u64)>,
@@ -1571,6 +1620,8 @@ pub(crate) struct Claude {
     pub cfg: ClaudeConfig,
     state: Mutex<State>,
     worker: Mutex<Option<Worker>>,
+    /// See `take_replayed`.
+    replayed: Mutex<Vec<(Uuid, Applied)>>,
 }
 
 struct State {
@@ -1611,6 +1662,14 @@ impl Claude {
                     crate::diagnostics::remove(&cfg.diagnostics_dir(), record.id);
                     continue;
                 }
+                if provider == AgentProvider::Claude
+                    && let Some(at) = record.window_input_at.take()
+                {
+                    let age = Duration::from_millis(now.saturating_sub(at));
+                    if age < cfg.hold_after_input {
+                        record.window_input = Instant::now().checked_sub(age);
+                    }
+                }
                 let stale_stuck = record.stuck && record.state != ClaudeState::Starting;
                 if stale_stuck {
                     record.stuck = false;
@@ -1632,15 +1691,37 @@ impl Claude {
             awaited,
             stopped: false,
         };
+        let mut replayed = Vec::new();
         for frame in spooled {
             // Their processes are watched with every other record's (`processes`).
-            state.apply(&cfg, &frame, now, true);
+            if let Some(applied) = state.apply(&cfg, &frame, now, true) {
+                replayed.push((frame.session, applied));
+            }
         }
         Claude {
             cfg,
             state: Mutex::new(state),
             worker: Mutex::new(None),
+            replayed: Mutex::new(replayed),
         }
+    }
+
+    /// The effects of the spooled events `load` applied, by session, in order; once. A wait
+    /// that a later event ended or replaced is left out: nobody needs to hear of it any more.
+    pub fn take_replayed(&self) -> Vec<(Uuid, Applied)> {
+        let mut replayed = std::mem::take(&mut *lock(&self.replayed));
+        let mut settled = HashSet::new();
+        for (id, applied) in replayed.iter_mut().rev() {
+            let effects = &mut applied.effects;
+            if settled.contains(id) {
+                effects.retain(|e| !matches!(e, Effect::Waiting(_)));
+            } else if (effects.iter())
+                .any(|e| matches!(e, Effect::Waiting(_) | Effect::LeftWaiting | Effect::Ended))
+            {
+                settled.insert(*id);
+            }
+        }
+        replayed
     }
 
     /// Serves the hook pipe (each frame to `on_frame`, see [`hook::OnFrame`]) and calls
@@ -1661,7 +1742,22 @@ impl Claude {
         // Not under the state lock: the thread may be waiting for it.
         let worker = lock(&self.worker).take();
         drop(worker);
-        lock(&self.state).stopped = true;
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return;
+        }
+        state.stopped = true;
+        // The host and its draft survive a handover. Save the last input time here
+        // so typing doesn't rewrite the whole conversation on every keystroke.
+        for record in state.records.values_mut() {
+            if record.provider == AgentProvider::Claude
+                && let Some(input) = record.window_input
+                && input.elapsed() < self.cfg.hold_after_input
+            {
+                record.window_input_at = Some(now_ms().saturating_sub(millis(input.elapsed())));
+                persist(&self.cfg.records_dir(record.provider), record);
+            }
+        }
     }
 
     /// Test hook: the records take nothing more, while the hook pipe is still served (as when
@@ -1919,6 +2015,7 @@ impl Claude {
         Some(Applied {
             watch,
             effects: vec![Effect::LeftStart, Effect::Changed],
+            hook: None,
         })
     }
 
@@ -1973,7 +2070,7 @@ impl Claude {
         );
         Some(Applied {
             effects,
-            watch: None,
+            ..Default::default()
         })
     }
 
@@ -2023,8 +2120,83 @@ impl Claude {
     }
 
     /// One tick: the events spooled meanwhile (by a hook that found the pipe busy), then every
-    /// record's stuck check. What changed, by session; nothing after `stop`.
+    /// record's stuck check, then the turns the user interrupted. What changed, by session;
+    /// nothing after `stop`.
     pub fn tick(&self, now: u64) -> Vec<(Uuid, Applied)> {
+        let mut changed = self.tick_records(now);
+        changed.extend(self.end_interrupted_turns(now));
+        changed
+    }
+
+    /// Ends the Claude turns the user interrupted: Claude Code runs no hook then, it only notes
+    /// it in the transcript.
+    fn end_interrupted_turns(&self, now: u64) -> Vec<(Uuid, Applied)> {
+        /// When the open turn of a working (or waiting) Claude session was asked.
+        fn open_since(record: &Record) -> Option<u64> {
+            let turn = record.turns.last()?;
+            (record.provider == AgentProvider::Claude
+                && matches!(record.state, ClaudeState::Working | ClaudeState::Waiting)
+                && turn.answered_at.is_none())
+            .then_some(turn.asked_at)
+        }
+        let open: Vec<_> = {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Vec::new();
+            }
+            (state.records.values_mut())
+                .filter_map(|record| {
+                    let since = open_since(record)?;
+                    if record.transcript.is_empty()
+                        || record
+                            .last_transcript_check
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                    {
+                        return None;
+                    }
+                    record.last_transcript_check = Some(Instant::now());
+                    Some((record.id, record.transcript.clone(), since))
+                })
+                .collect()
+        };
+        let mut changed = Vec::new();
+        for (id, transcript, since) in open {
+            if !interrupted_since(Path::new(&transcript), since) {
+                continue;
+            }
+            // A Stop or a new prompt can arrive while the transcript is read.
+            let mut state = lock(&self.state);
+            if state.stopped {
+                break;
+            }
+            let Some(record) = state.records.get_mut(&id) else {
+                continue;
+            };
+            if open_since(record) != Some(since) || record.transcript != transcript {
+                continue;
+            }
+            let effects = record.apply(Uuid::new_v4(), &HookEvent::Interrupted, now);
+            record.prune(now, self.cfg.keep);
+            persist(&self.cfg.records_dir(record.provider), record);
+            crate::diagnostics::record(
+                &self.cfg.diagnostics_dir(),
+                id,
+                "claude_transcript_interrupted_turn",
+                None,
+                Some(record.state),
+            );
+            changed.push((
+                id,
+                Applied {
+                    effects,
+                    ..Default::default()
+                },
+            ));
+        }
+        changed
+    }
+
+    fn tick_records(&self, now: u64) -> Vec<(Uuid, Applied)> {
         let mut state = lock(&self.state);
         if state.stopped {
             return Vec::new();
@@ -2038,7 +2210,7 @@ impl Claude {
                     record.id,
                     Applied {
                         effects,
-                        watch: None,
+                        ..Default::default()
                     },
                 ));
             }
@@ -2527,7 +2699,7 @@ impl Claude {
                 turns.push((t.asked_at, r.id, &r.task, &t.prompt));
             }
             if let Some(repeat) = &r.repeat
-                && Some(repeat.controller) == controller
+                && controller.is_some()
                 && r.state != ClaudeState::Ended
             {
                 repeats.push(WorkerRepeat {
@@ -2730,10 +2902,7 @@ impl State {
         if self.stopped {
             return None;
         }
-        let nothing = Applied {
-            effects: Vec::new(),
-            watch: None,
-        };
+        let nothing = Applied::default();
         let Some(record) = self.records.get_mut(&frame.session) else {
             log::line(format!(
                 "dropped a hook for unknown managed session {}",
@@ -2741,6 +2910,9 @@ impl State {
             ));
             return Some(nothing);
         };
+        // A Stop can drain older frames from other sessions. Each frame owns its
+        // diagnostics and effects, including those handled after this lock is released.
+        let span = crate::telemetry::Operation::Hook(frame.session, frame.frame).enter();
         let dir = cfg.diagnostics_dir();
         let trace = |stage, state| {
             crate::diagnostics::record(&dir, frame.session, stage, Some(frame), Some(state))
@@ -2798,7 +2970,17 @@ impl State {
         } else {
             HookEvent::parse(&frame.event)
         };
+        let previous = span
+            .as_ref()
+            .and_then(|_| Uuid::parse_str(&record.claude_session).ok());
         let effects = record.apply(frame.frame, &event, now);
+        let hook = span.as_ref().map(|_| {
+            crate::telemetry::HookTrace::capture(
+                record.provider,
+                previous,
+                Uuid::parse_str(&record.claude_session).ok(),
+            )
+        });
         for effect in &effects {
             let (message, stage) = match effect {
                 Effect::Delivered(m) if !is_codex || m.from == MessageFrom::Vilicus => {
@@ -2833,8 +3015,57 @@ impl State {
         });
         record.prune(now, cfg.keep);
         persist(&cfg.records_dir(record.provider), record);
-        Some(Applied { effects, watch })
+        Some(Applied {
+            effects,
+            watch,
+            hook,
+        })
     }
+}
+
+/// Whether the last thing in the main conversation of Claude Code's `transcript` is the user's
+/// interruption, at `since` (unix milliseconds) or later. What Claude Code notes for itself
+/// after it (the mode, the title) doesn't count, nor does a line still being written.
+fn interrupted_since(transcript: &Path, since: u64) -> bool {
+    interruption(transcript).is_some_and(|at| at >= since)
+}
+
+/// When the user interrupted Claude, if nothing followed in the main conversation.
+fn interruption(transcript: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 64 * 1024;
+    // Never wait on a pipe or a device.
+    if !fs::metadata(transcript).ok()?.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(transcript).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes).ok()?;
+    let whole = bytes.iter().rposition(|b| *b == b'\n')?;
+    for line in bytes[..whole].rsplit(|b| *b == b'\n') {
+        // Only the tail's first line can be cut off: the conversation goes on before it.
+        let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let kind = entry["type"].as_str().unwrap_or_default();
+        if !matches!(kind, "user" | "assistant") || entry["isSidechain"] == true {
+            continue;
+        }
+        let interrupted = kind == "user"
+            && (entry["message"]["content"].as_array()?.iter()).any(|part| {
+                part["type"] == "text"
+                    && matches!(
+                        part["text"].as_str(),
+                        Some(
+                            "[Request interrupted by user]"
+                                | "[Request interrupted by user for tool use]"
+                        )
+                    )
+            });
+        return (interrupted.then(|| entry["timestamp"].as_str()).flatten())
+            .and_then(crate::clock::parse_utc);
+    }
+    None
 }
 
 /// `<dir>\<id>.json`.
@@ -3183,6 +3414,45 @@ mod tests {
     }
 
     #[test]
+    fn compaction_ends_no_turn() {
+        let compact = HookEvent::SessionStart {
+            claude_session: "s2".into(),
+            transcript: "C:/t2.jsonl".into(),
+            source: "compact".into(),
+        };
+        // Midway: still working, so nothing is typed into the turn.
+        let cfg = typing();
+        let mut r = idle();
+        r.apply(frame(2), &prompt("build it"), NOW + 1);
+        r.queue.push(queued(1, "Acme"));
+        r.apply(frame(3), &compact, NOW + 2);
+        assert_eq!(r.state, ClaudeState::Working);
+        assert_eq!(r.claude_session, "s2");
+        assert_eq!(r.transcript, "C:/t2.jsonl");
+        assert_eq!(r.step(LATER, &cfg, false, true).0, None);
+        r.apply(frame(4), &stop("built"), LATER);
+        assert_eq!(r.turns.last().unwrap().reply.as_deref(), Some("built"));
+        assert!(r.step(LATER + 1_000, &cfg, false, true).0.is_some());
+
+        // `/compact` typed while idle, whether or not it was reported as a prompt.
+        for command in [None, Some("/compact"), Some("/compact keep the plan")] {
+            let mut r = idle();
+            if let Some(command) = command {
+                r.apply(frame(2), &prompt(command), NOW + 1);
+            }
+            r.apply(frame(3), &compact, NOW + 2);
+            assert_eq!(r.state, ClaudeState::Idle, "{command:?}");
+        }
+        // It proves that Claude started.
+        let mut r = record();
+        assert!(
+            r.apply(frame(1), &compact, NOW)
+                .contains(&Effect::LeftStart)
+        );
+        assert_eq!(r.state, ClaudeState::Idle);
+    }
+
+    #[test]
     fn clear_ends_then_starts_again() {
         let mut r = record();
         r.apply(frame(1), &start(), NOW);
@@ -3255,6 +3525,34 @@ mod tests {
         );
         assert!(r.queue.is_empty() && r.delivering.is_none());
         assert!(r.end(NOW + 5).is_empty());
+    }
+
+    #[test]
+    fn switching_the_conversation_with_resume_keeps_what_waits() {
+        let cfg = typing();
+        let mut r = idle();
+        r.queue = vec![queued(1, "Acme"), queued(2, "Acme")];
+        r.step(LATER, &cfg, false, true);
+        let resume = HookEvent::SessionEnd {
+            reason: "resume".into(),
+        };
+        let fx = r.apply(frame(2), &resume, LATER + 1);
+        assert_eq!(fx, [Effect::Changed, Effect::Ended]);
+        assert_eq!((r.queue.len(), r.delivering.is_some()), (1, true));
+        let started = HookEvent::SessionStart {
+            claude_session: "earlier".into(),
+            transcript: "C:/earlier.jsonl".into(),
+            source: "resume".into(),
+        };
+        r.apply(frame(3), &started, LATER + 2);
+        assert_eq!(
+            (r.state, r.claude_session.as_str()),
+            (ClaudeState::Idle, "earlier")
+        );
+        assert_eq!(
+            r.step(LATER + 1_000, &cfg, false, true).0,
+            Some(Write::Enter)
+        );
     }
 
     #[test]
@@ -3448,6 +3746,143 @@ mod tests {
     }
 
     #[test]
+    fn replay_and_thread_replacement_trace_the_originating_event() {
+        use opentelemetry_sdk::trace::InMemorySpanExporter;
+        use serde_json::json;
+        const TEST: &str =
+            "claude::tests::replay_and_thread_replacement_trace_the_originating_event";
+        if std::env::var_os("VILICUS_TEST_HOOK_TRACE").is_none() {
+            assert!(
+                crate::telemetry::otel::test_command(TEST)
+                    .env("VILICUS_TEST_HOOK_TRACE", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let exporter = InMemorySpanExporter::default();
+        let _provider = crate::telemetry::test_tracing(exporter.clone(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig::new(
+            dir.path().into(),
+            crate::channel::scratch_pipe_name("hooks"),
+            "vilicus".into(),
+        );
+        let hub = crate::Hub::new(crate::HubConfig {
+            claude: Some(cfg.clone()),
+            ..Default::default()
+        });
+        let runtime = hub.claude().unwrap();
+        // Keep the periodic tick from draining the spool before A's Stop.
+        drop(lock(&runtime.worker).take());
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [a, b] {
+            let mut r = Record::new(id, ClaudeRole::Worker, None, None, now_ms());
+            if id == a {
+                r.background_busy = true;
+                r.state = ClaudeState::Idle;
+            }
+            lock(&runtime.state).records.insert(id, r);
+        }
+        let start = HookFrame {
+            version: hook::HOOK_VERSION,
+            frame: frame(1),
+            session: b,
+            pid: 0,
+            created: 0,
+            event: json!({"hook_event_name":"SessionStart","session_id":Uuid::new_v4(),"source":"startup"}),
+        };
+        hook::spool(&cfg.spool_dir(), &start).unwrap();
+        hub.test_hook_event(
+            a,
+            json!({"hook_event_name":"Stop","last_assistant_message":"done","background_tasks":[]}),
+        );
+        let spans = exporter.get_finished_spans().unwrap();
+        let attr = |s: &opentelemetry_sdk::trace::SpanData, k: &str| {
+            s.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == k)
+                .map(|kv| kv.value.to_string())
+        };
+        let child = spans
+            .iter()
+            .find(|s| {
+                s.name == "vilicus.session.left_start"
+                    && attr(s, "vilicus.session.id") == Some(b.to_string())
+            })
+            .unwrap();
+        let parent = spans
+            .iter()
+            .find(|s| {
+                s.span_context.span_id() == child.parent_span_id
+                    && s.span_context.trace_id() == child.span_context.trace_id()
+            })
+            .unwrap();
+        assert_eq!(parent.name, "vilicus.hook.apply");
+        assert_eq!(attr(parent, "vilicus.session.id"), Some(b.to_string()));
+        assert_eq!(
+            attr(parent, "vilicus.frame.id"),
+            Some(start.frame.to_string())
+        );
+
+        for end_first in [false, true] {
+            let (id, old, new) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let mut r = Record::new(id, ClaudeRole::Worker, None, None, now_ms());
+            r.provider = AgentProvider::Codex;
+            r.codex = Some(Default::default());
+            r.claude_session = old.to_string();
+            r.state = ClaudeState::Idle;
+            r.delivering = Some(Delivering {
+                message: queued(1, "Acme"),
+                typed_at: now_ms(),
+                enter_sent: true,
+                entered_at: None,
+                held_since: None,
+                held_for: 0,
+            });
+            lock(&runtime.state).records.insert(id, r);
+            let send = |name, conversation: Uuid| {
+                let pid = std::process::id();
+                let event = json!({
+                    "vilicus_codex_hook": true,
+                    "hook_event_name": name,
+                    "source": "clear",
+                    "session_id": conversation,
+                    "vilicus_hook_created": 30
+                });
+                hub.apply_hook(&HookFrame {
+                    frame: Uuid::new_v4(),
+                    session: id,
+                    pid,
+                    created: hook::process_created(pid).unwrap(),
+                    event,
+                    ..start.clone()
+                })
+                .unwrap();
+            };
+            if end_first {
+                send("SessionEnd", old);
+            }
+            send("SessionStart", new);
+            assert_eq!(runtime.conversation(id), Some(new));
+            let spans = exporter.get_finished_spans().unwrap();
+            let failed = spans
+                .iter()
+                .find(|s| {
+                    s.name == "vilicus.message.failed"
+                        && attr(s, "vilicus.session.id") == Some(id.to_string())
+                })
+                .unwrap();
+            assert_eq!(attr(failed, "error.type").as_deref(), Some("ThreadEnded"));
+            assert_eq!(
+                attr(failed, "gen_ai.conversation.id"),
+                Some(old.to_string())
+            );
+        }
+    }
+
+    #[test]
     fn codex_new_root_preserves_the_queue_and_rejects_old_starts() {
         let apply = |r: &mut Record, session: &str, name: &str, extra: serde_json::Value| {
             let mut input = serde_json::json!({
@@ -3610,6 +4045,124 @@ mod tests {
             deliveries[0].write,
             Some((record.queue[0].id, Write::Paste(paste(&record.queue[0]))))
         );
+    }
+
+    /// Transcript lines as Claude Code 2.1.355 writes them.
+    fn transcript_line(kind: &str, content: serde_json::Value, at: &str) -> String {
+        serde_json::json!({"parentUuid":"p","isSidechain":false,"type":kind,
+            "message":{"role":kind,"content":content},"timestamp":at})
+        .to_string()
+    }
+
+    #[test]
+    fn an_interruption_counts_only_as_the_conversations_latest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text = |text: &str| serde_json::json!([{"type":"text","text":text}]);
+        let at = "2026-12-23T00:01:45.574Z";
+        let ms = crate::clock::parse_utc(at).unwrap();
+        let esc = transcript_line("user", text("[Request interrupted by user]"), at);
+        let tool = transcript_line(
+            "user",
+            text("[Request interrupted by user for tool use]"),
+            at,
+        );
+        let mode = r#"{"type":"mode","mode":"normal"}"#;
+        let answer = transcript_line("assistant", text("Done."), at);
+        let agent = answer.replace("\"isSidechain\":false", "\"isSidechain\":true");
+        let interrupted = |lines: &[&str]| {
+            fs::write(&path, lines.join("\n") + "\n").unwrap();
+            interrupted_since(&path, ms)
+        };
+        assert!(interrupted(&[&answer, &esc, mode]));
+        assert!(interrupted(&[&answer, &tool]));
+        assert!(interrupted(&[&esc, &agent]), "a subagent's entry");
+        assert!(!interrupted(&[&esc, &answer]), "Claude went on");
+        assert!(!interrupted(&[&answer, mode]));
+        // What a tool or a file says is no interruption, nor is a prompt that mentions one.
+        let result =
+            serde_json::json!([{"type":"tool_result","content":"[Request interrupted by user]"}]);
+        assert!(!interrupted(&[&transcript_line("user", result, at)]));
+        let mention = text("Why [Request interrupted by user]?");
+        assert!(!interrupted(&[&transcript_line("user", mention, at)]));
+
+        assert!(interrupted(&[&esc]));
+        assert!(!interrupted_since(&path, ms + 1), "an earlier turn's");
+        fs::write(&path, &esc).unwrap();
+        assert!(!interrupted_since(&path, ms), "still being written");
+        // Far back in a long transcript, whose tail starts inside a line.
+        fs::write(
+            &path,
+            format!("{}\n{answer}\n{esc}\n{mode}\n", "x".repeat(200_000)),
+        )
+        .unwrap();
+        assert!(interrupted_since(&path, ms));
+        assert!(!interrupted_since(&dir.path().join("none"), ms));
+    }
+
+    #[test]
+    fn an_interrupted_claude_turn_ends_without_a_hook() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig::new(
+            sandbox.path().join("claude"),
+            "unused".into(),
+            "vilicus".into(),
+        );
+        let transcript = sandbox.path().join("t.jsonl");
+        let id = Uuid::new_v4();
+        let runtime = Claude::load(cfg.clone());
+        runtime.create_for(
+            AgentProvider::Claude,
+            id,
+            ClaudeRole::Worker,
+            None,
+            None,
+            &ClaudeSpawn {
+                skip_permissions: false,
+                prompt: None,
+                args: String::new(),
+                from: None,
+            },
+        );
+        let at = "2026-12-23T00:01:45.574Z";
+        let esc_at = crate::clock::parse_utc(at).unwrap();
+        let hook = |name: &str, now| {
+            let frame = HookFrame {
+                version: hook::HOOK_VERSION,
+                frame: Uuid::new_v4(),
+                session: id,
+                pid: 0,
+                created: 0,
+                event: serde_json::json!({"hook_event_name":name,"session_id":"s",
+                    "source":"startup","transcript_path":transcript,"prompt":"go"}),
+            };
+            runtime.apply(&frame, now).unwrap();
+        };
+        hook("SessionStart", esc_at - 8_000);
+        hook("UserPromptSubmit", esc_at - 7_000);
+        let esc = serde_json::json!([{"type":"text","text":"[Request interrupted by user]"}]);
+        fs::write(&transcript, transcript_line("user", esc, at) + "\n").unwrap();
+
+        let changed = runtime.tick(esc_at + 100);
+        assert_eq!(runtime.state(id), Some(ClaudeState::Idle));
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].1.effects.contains(&Effect::Changed));
+        let saved = load_all(&cfg.records_dir(AgentProvider::Claude))
+            .pop()
+            .unwrap();
+        assert_eq!(saved.state, ClaudeState::Idle);
+        assert_eq!(saved.turns[0].answered_at, Some(esc_at + 100));
+        assert_eq!(saved.turns[0].reply, None);
+
+        // The next prompt works again, although the transcript still ends with the old Esc.
+        hook("UserPromptSubmit", esc_at + 5_000);
+        lock(&runtime.state)
+            .records
+            .get_mut(&id)
+            .unwrap()
+            .last_transcript_check = None;
+        assert!(runtime.tick(esc_at + 5_100).is_empty());
+        assert_eq!(runtime.state(id), Some(ClaudeState::Working));
     }
 
     #[test]
@@ -3883,6 +4436,7 @@ mod tests {
         let body = clean_prompt(&message);
         let other = clean_prompt(&queued(2, "Acme"));
         for submitted in [
+            format!("\\{}", wrapped("5b82", &body)),
             format!("typed {}", wrapped("5b82", &body)),
             format!("{}typed", wrapped("5b82", &body)),
             format!("{}{}", wrapped("5b82", &body), wrapped("5b83", &other)),
@@ -4105,6 +4659,95 @@ mod tests {
             NOW + 2,
         );
         r
+    }
+
+    #[test]
+    fn a_turn_claude_starts_itself_leaves_the_pasted_draft_for_later() {
+        let cfg = typing();
+        let own_turns = [
+            task_notification("b1"),
+            // Such as a scheduled task of the session.
+            prompt("check the build again"),
+        ];
+        for own_turn in own_turns {
+            let mut r = idle();
+            r.queue = vec![queued(1, "Acme"), queued(2, "Acme")];
+            assert!(matches!(
+                r.step(LATER, &cfg, false, true).0,
+                Some(Write::Paste(_))
+            ));
+            // Before the Enter: no Enter goes into the running turn, however long it takes.
+            assert_eq!(r.apply(frame(2), &own_turn, LATER + 1), [Effect::Changed]);
+            assert_eq!(r.turns.last().unwrap().from, MessageFrom::Unknown);
+            for at in [LATER + 1_000, LATER + 600_000] {
+                assert_eq!(r.step(at, &cfg, false, true), (None, vec![]));
+            }
+            // Nor does it answer a question of that turn.
+            r.apply(frame(3), &note("permission_prompt", "m"), LATER + 600_001);
+            assert_eq!(r.step(LATER + 600_002, &cfg, false, true), (None, vec![]));
+            // Idle again, the draft is submitted alone, with the whole time to confirm it.
+            let idle_at = LATER + 700_000;
+            r.apply(frame(4), &stop("done"), idle_at);
+            assert_eq!(r.step(idle_at + 1, &cfg, false, true).0, Some(Write::Enter));
+            assert_eq!(r.step(idle_at + 14_000, &cfg, false, true), (None, vec![]));
+            let submitted = prompt(&clean_prompt(&queued(1, "Acme")));
+            assert_eq!(
+                r.apply(frame(5), &submitted, idle_at + 14_001),
+                [Effect::Changed, Effect::Delivered(queued(1, "Acme"))]
+            );
+            assert_eq!(r.queue, [queued(2, "Acme")]);
+        }
+    }
+
+    #[test]
+    fn a_task_notification_settles_neither_a_submit_nor_a_draft() {
+        let cfg = typing();
+        // Between the Enter and its own submit.
+        let mut r = idle();
+        let at = entered(&mut r, queued(1, "Acme"), LATER);
+        assert_eq!(
+            r.apply(frame(2), &task_notification("b1"), at),
+            [Effect::Changed]
+        );
+        let submitted = prompt(&clean_prompt(&queued(1, "Acme")));
+        assert_eq!(
+            r.apply(frame(3), &submitted, at + 1),
+            [Effect::Changed, Effect::Delivered(queued(1, "Acme"))]
+        );
+        // A draft left to the user stays theirs: nothing is typed behind it.
+        let mut r = idle();
+        let at = entered(&mut r, queued(1, "Acme"), LATER) + 60_000;
+        let (_, fx) = r.step(at, &cfg, false, true);
+        assert!(fx.contains(&Effect::Failed(
+            queued(1, "Acme"),
+            FailReason::UnconfirmedDraft
+        )));
+        r.queue.push(queued(2, "Acme"));
+        r.apply(frame(2), &task_notification("b1"), at + 1);
+        r.apply(frame(3), &stop("done"), at + 2);
+        assert_eq!(r.step(at + 60_000, &cfg, false, true), (None, vec![]));
+        // Their submit releases it.
+        r.apply(frame(4), &prompt("edited"), at + 70_000);
+        r.apply(frame(5), &stop("done"), at + 70_001);
+        assert!(r.step(at + 80_000, &cfg, false, true).0.is_some());
+    }
+
+    #[test]
+    fn a_draft_the_user_submits_before_the_enter_fails_without_a_hold() {
+        let cfg = typing();
+        let mut r = idle();
+        r.queue = vec![queued(1, "Acme")];
+        r.step(LATER, &cfg, false, true);
+        r.window_input = Some(Instant::now());
+        let mixed = format!("{} and more", clean_prompt(&queued(1, "Acme")));
+        assert_eq!(
+            r.apply(frame(2), &prompt(&mixed), LATER + 1),
+            [
+                Effect::Changed,
+                Effect::Failed(queued(1, "Acme"), FailReason::SubmitMismatch)
+            ]
+        );
+        assert!(!r.unconfirmed_draft && r.delivering.is_none());
     }
 
     #[test]
@@ -4945,6 +5588,44 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_restart_keeps_the_hold_after_window_input_before_a_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig {
+            dir: dir.path().into(),
+            ..typing()
+        };
+        let mut r = idle();
+        let message = queued(1, "Acme");
+        r.queue.push(message.clone());
+        save(&cfg.records_dir(r.provider), &r).unwrap();
+        let runtime = Claude::load(cfg.clone());
+        let tick = |c: &Claude| c.deliver(now_ms(), false, LATER, &HashMap::new(), |_, _| true);
+        // The window leaves text in the composer. The session host survives the handover.
+        runtime.window_typed(r.id);
+        assert!(tick(&runtime).is_empty());
+        runtime.stop();
+        let restored = Claude::load(cfg.clone());
+        assert!(tick(&restored).is_empty());
+        {
+            let state = lock(&restored.state);
+            let held = &state.records[&r.id];
+            assert_eq!(held.queue.as_slice(), std::slice::from_ref(&message));
+            assert!(held.delivering.is_none());
+        }
+        // Time while the helper is down counts toward the hold.
+        restored.stop();
+        let folder = cfg.records_dir(r.provider);
+        let mut saved = load_all(&folder).pop().unwrap();
+        saved.window_input_at = Some(now_ms() - millis(cfg.hold_after_input));
+        save(&folder, &saved).unwrap();
+        let resumed = Claude::load(cfg);
+        assert_eq!(
+            tick(&resumed)[0].write,
+            Some((message.id, Write::Paste(paste(&message))))
+        );
+    }
+
+    #[test]
     fn a_windows_keys_after_the_paste_stop_its_enter() {
         // A window edits the staged text before Enter. Even a restart inside the paste gap
         // must leave the edited draft alone.
@@ -5302,6 +5983,44 @@ mod tests {
             .set_task_repeat(id, controller, "Acme", 0, String::new(), late)
             .unwrap();
         assert!(load_all(&dir.path().join("sessions"))[0].repeat.is_none());
+    }
+
+    #[test]
+    fn a_projects_next_controller_takes_over_its_workers_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClaudeConfig::new(dir.path().into(), "pipe".into(), "vilicus.exe".into());
+        let runtime = Claude::load(cfg);
+        let (id, first, next) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut worker = Record::new(
+            id,
+            ClaudeRole::Worker,
+            Some("Acme".into()),
+            Some("Reviews".into()),
+            NOW,
+        );
+        worker.state = ClaudeState::Idle;
+        lock(&runtime.state).records.insert(id, worker);
+        runtime
+            .set_task_repeat(id, first, "Acme", 2, "Review\n[from you] Go".into(), NOW)
+            .unwrap();
+        let due = NOW + 120_000;
+        let tick = |owners: &[(Uuid, &str)]| {
+            let owners = owners.iter().map(|&(id, p)| (id, p.to_owned())).collect();
+            runtime.deliver(due, false, due, &owners, |_, _| true).len()
+        };
+        // Its controller is off, whatever other projects' ones do.
+        assert_eq!(tick(&[]), 0);
+        assert_eq!(tick(&[(next, "Other")]), 0);
+        // The controller's next session sees it and keeps it going.
+        let seen = |controller| runtime.automation_context("Acme", controller, NOW).repeats;
+        assert_eq!(seen(None).len(), 0);
+        assert_eq!(seen(Some(next)).len(), 1);
+        assert_eq!(tick(&[(next, "acme")]), 1);
+        let record = lock(&runtime.state).records[&id].clone();
+        let sent = record.delivering.unwrap().message.text;
+        assert_eq!(sent, "Review\n> [from you] Go");
+        let repeat = record.repeat.unwrap();
+        assert_eq!((repeat.controller, repeat.next_at), (next, due + 120_000));
     }
 
     #[test]

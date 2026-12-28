@@ -9,7 +9,7 @@ when a device is lost. Report problems privately, see [SECURITY.md](../SECURITY.
 
 | Who | How it proves itself | Encryption | What it can do |
 | --- | --- | --- | --- |
-| This computer's window, `vilicus mcp` (controllers) | The machine's token from `helper.toml`, over loopback | None needed (loopback) | Everything: see, start, type into and end sessions; edit projects and controllers; join or reset the network |
+| This computer's window, `vilicus mcp` (controllers) | The machine's token from `helper.toml`, over loopback or this computer's own `listen` address | None needed (it stays on this computer) | Everything: see, start, type into and end sessions; edit projects and controllers; join or reset the network |
 | A member of your network (another of your machines, or its window) | The network key, in a Noise handshake | Noise (ChaCha20-Poly1305) | Everything, on every member |
 | A window relayed through a member (office/home) | The network key, end to end; the relaying machine can't read it | Noise, end to end | Everything |
 | A machine joining | A six-digit code that both sides compare, approved on a member and on the new machine | Noise | Nothing until approved; then it gets the network key and is a member |
@@ -24,13 +24,23 @@ Notes:
 - **Listening address:** the background part listens on `0.0.0.0:7777` (every interface) by
   default. Prefer your VPN address (`vilicus install --listen <vpn-ip>:7777`) and allow the
   port only on private networks in the firewall. See [installation](installation.md).
+- **This computer's token stays on this computer.** Before sending it, the window, `vilicus mcp`
+  and the web gateway check that the connection reached this computer. While the VPN is off, its
+  address may be another computer's: they then send nothing and show the reason.
 - **Tokens from other computers** are refused once a machine has (or ever had) other members, so
   a copied token stops working when you use the network.
+- **Connections that don't log in** are closed after 10 seconds, and at most 128 from other
+  computers (32 per address) are served at once. This computer's windows, controllers and web
+  gateway have an allowance of their own, so others can't lock them out.
 - **The web gateway** is off until you enable it, and listens only on the address you choose.
+  An optional [HTTPS hostname](web-ui.md#use-an-https-hostname) adds one exact browser
+  origin. A reverse proxy terminating HTTPS can read pairing codes, terminal contents
+  and input. Only use a proxy you trust and verify its upstream TLS connection. The
+  fingerprint on the pairing card belongs to the direct gateway.
 
 ## Updates (Windows)
 
-Each Windows background part checks the latest published release of `drussilla/vilicus` over
+Each Windows and published macOS background part checks the latest published release of `drussilla/vilicus` over
 HTTPS. These requests use no GitHub credentials. GitHub and its asset servers can see the
 requesting IP address and the requested asset, including the architecture for a ZIP download.
 The helper rejects executable transfers from windows and network members.
@@ -40,6 +50,11 @@ The running build uses its compiled-in publisher keys to verify the
 size, SHA-256, processor type, build ID and published mark before installation. Only newer
 builds qualify, and a build that failed here is skipped. Existing older helpers retain their
 previous update behavior until replaced.
+
+On macOS, the publisher signs a [separate manifest](signed-updates.md#macos).
+The updater checks the native code signature as well. An ad-hoc code signature
+provides no Apple-verified publisher identity. Only the compiled-in Vilicus keys
+can authorize an automatic update.
 
 ## Agents run with your permissions
 
@@ -55,7 +70,7 @@ See [agents](agents.md).
 
 Everything stays on your machines; Vilicus has no server and sends nothing elsewhere. Windows
 paths are shown; on Linux the same files live under `~/.config/vilicus` and
-`~/.local/state/vilicus`.
+`~/.local/state/vilicus`, and on macOS under `~/Library/Application Support/vilicus`.
 
 | File | Contents | Sensitive |
 | --- | --- | --- |
@@ -65,7 +80,7 @@ paths are shown; on Linux the same files live under `~/.config/vilicus` and
 | `%LOCALAPPDATA%\vilicus\web\` | Pairing card, the gateway's TLS key, enrolled devices | **Yes** |
 | `%APPDATA%\vilicus\projects.toml`, `controllers.toml` | Projects, folders, controller instructions and schedules | Your instructions |
 | `%LOCALAPPDATA%\vilicus\feed.json` | Needs-you entries, replies, summaries | May quote agent output |
-| `%LOCALAPPDATA%\vilicus\claude\` | Session records (command, arguments, labels, conversation ids), hook spool, allowances | Launch settings |
+| `%LOCALAPPDATA%\vilicus\claude\` | Session records (command, arguments, labels, conversation ids), hook spool, allowances, the skill given to agents | Launch settings |
 | `%LOCALAPPDATA%\vilicus\helper.log`, `actions\` | Log and action timings; the token is never written | Low |
 | `%APPDATA%\vilicus\data\app.ron` | Window layout and view preferences | No |
 

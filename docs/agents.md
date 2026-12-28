@@ -50,6 +50,11 @@ session that is still at its first screen after 60 seconds is **stuck at start**
 Code's folder-trust question, which `--dangerously-skip-permissions` does not skip. Open the
 session and answer it.
 
+After you type in a Claude terminal, Vilicus waits 60 seconds before pasting a queued message.
+An orderly helper restart keeps the remaining delay. Text left in the composer after the
+delay can be submitted together with the queued message. If you type between the paste and
+Enter, Vilicus leaves submission to you.
+
 If a queued Claude prompt times out, open the worker terminal and review the draft. You can
 edit or replace it before submitting. Vilicus holds subsequent pastes until Claude reports
 a submit. An exact match credits the original sender even after a helper restart. A changed
@@ -88,7 +93,8 @@ A project controller's `start_session` tool defaults to skipping permission prom
   standup summary; it appears under **SUMMARIES** with **Copy**.
 - A controller is restarted when it dies and gives up after 3 restarts in 10 minutes (the
   project's row says `gave up`). `Controller` and `Root controller` are reserved task names. A
-  project whose controller is on can't be renamed: turn the controller off first.
+  project whose controller is on can't be renamed: turn the controller off first. Its
+  instructions, schedules and suggestions then go with the new name.
 
 Workers started with an assignment by a controller, scheduler, or parent worker close automatically
 after the final reply. Their turns remain available through `read_session`. A worker with queued
@@ -102,7 +108,7 @@ Use the project’s **Instructions** field for project context, tasks, and timin
 
 Another project could use “Every hour, check my open PRs, resolve merge conflicts, and address outstanding review comments. Run the affected tests before pushing fixes.”
 
-An enabled project controller reads its saved instructions and starts work as soon as its agent is ready. Editing those instructions starts a fresh controller with the updated assignment. For recurring work it can start a named worker on its own machine and use `set_task_repeat` to send the same instruction at the requested interval. The default is 30 minutes when you ask for periodic work without specifying a cadence. Each pass waits for an idle worker. Missed intervals produce one pass when work resumes. Turning the controller off stops its repeats.
+An enabled project controller reads its saved instructions and starts work as soon as its agent is ready. Editing those instructions starts a fresh controller with the updated assignment. For recurring work it can start a named worker on its own machine and use `set_task_repeat` to send the same instruction at the requested interval. The default is 30 minutes when you ask for periodic work without specifying a cadence. Each pass waits for an idle worker. Missed intervals produce one pass when work resumes. The controller's next session takes over the repeats, also after a restart. Turning the controller off stops them; turned on again, it takes them up where they were, and can change or end them.
 
 **Pause controllers** (feed header, or the tray's menu) interrupts every controller that is
 working and holds what would be typed into them until **Resume controllers**. The feed shows
@@ -159,8 +165,28 @@ Keep recurring assignments in the controller's instructions field.
 
 For example, ask a worker to "Read the project description, start a child to review the failing
 tests, then read its findings." Each child gets its own worker identity. Child starts use the
-existing project start allowance and the provider's normal permission settings. The hierarchy
+existing project start allowance and the provider's normal permission settings. So do the sessions
+started by [schedules a worker creates or rewrites](controller-scheduler.md). The hierarchy
 governs Vilicus MCP calls. Shell commands still run with the session's configured OS permissions.
+
+### The Vilicus skill
+
+Agents that Vilicus starts with these tools also get a short skill, `using-vilicus-mcp`: which
+tool to pick, how to delegate and follow up, and the limits. Each role gets its own version,
+naming only the tools it has. There is nothing to install or turn on, and sessions already
+running get it when they are next started.
+
+- **Claude Code** loads it for that session only (`--plugin-dir`); it appears as
+  `vilicus-session:using-vilicus-mcp`.
+- **Codex** has no option for a single session's skills, so Vilicus's `SessionStart` hook tells
+  the session its name, what it is for and which file to read. It isn't in Codex's own skill
+  list, and it needs the Vilicus hooks to be [trusted](#codex-quick-start).
+
+The files are Vilicus's own, in `%LOCALAPPDATA%\vilicus\claude\skills\`, and are rewritten when
+a new build starts a session, so don't edit them. Your Claude and Codex settings, skills,
+plugins and permissions, and the project's own, stay as they are. Sessions outside a project
+don't have the tools and don't get the skill. If the files can't be written, the session starts
+without them and `helper.log` says why.
 
 A worker assigned to a [project automation](controller-scheduler.md#project-automations)
 can submit its watcher result with `complete_scan` or its stage report with `finish_step`.

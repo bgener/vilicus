@@ -2,6 +2,9 @@
 #[allow(dead_code)]
 mod common;
 
+#[path = "common/otel.rs"]
+mod otel;
+
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SpanData};
 use std::time::{Duration, Instant};
 #[cfg(not(windows))]
@@ -146,22 +149,26 @@ fn exercise(endpoint: Option<String>) -> Vec<SpanData> {
     selected
 }
 
-#[test]
-#[ignore = "requires Docker"]
-fn otel_e2e() {
+fn jaeger() -> testcontainers::ContainerRequest<testcontainers::GenericImage> {
     use testcontainers::{
         GenericImage, ImageExt,
         core::{IntoContainerPort, WaitFor, wait::HttpWaitStrategy},
-        runners::SyncRunner,
     };
-    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-    let container = GenericImage::new("jaegertracing/jaeger", "2.17.0")
+    const TAG: &str =
+        "2.17.0@sha256:6266573208d665ce5c17483bce0a75d0806480d92c84766d288d0aee885ce708";
+    GenericImage::new("jaegertracing/jaeger", TAG)
         .with_exposed_port(4318.tcp())
         .with_exposed_port(16686.tcp())
         .with_wait_for(WaitFor::http(
             HttpWaitStrategy::new("/")
                 .with_port(16686.tcp())
                 .with_expected_status_code(200u16),
+        ))
+        // The OTLP receiver starts independently. Its POST-only route rejects GET.
+        .with_wait_for(WaitFor::http(
+            HttpWaitStrategy::new("/v1/traces")
+                .with_port(4318.tcp())
+                .with_expected_status_code(405u16),
         ))
         .with_mapped_port(0, 4318.tcp())
         .with_mapped_port(0, 16686.tcp())
@@ -177,8 +184,110 @@ fn otel_e2e() {
                 }
             }
         })
-        .start()
+}
+
+#[test]
+fn jaeger_is_pinned_and_waits_for_both_services() {
+    let image = jaeger();
+    let descriptor = image.descriptor();
+    let digest = descriptor
+        .strip_prefix("jaegertracing/jaeger:2.17.0@sha256:")
         .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(image.ready_conditions().len(), 2);
+}
+
+fn query_traces(url: &str) -> Result<String, ureq::Error> {
+    match ureq::get(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .call()
+    {
+        // An empty result goes through the same deadline and backoff as a partial trace.
+        Err(ureq::Error::StatusCode(404)) => Ok(String::new()),
+        response => response?.body_mut().read_to_string(),
+    }
+}
+
+#[test]
+fn only_missing_traces_are_retried() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api/v3/traces", server.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for (status, body) in [
+            ("404 Not Found", "No traces found"),
+            ("200 OK", "{}"),
+            ("500 Error", ""),
+        ] {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    assert!(query_traces(&url).unwrap().is_empty());
+    assert_eq!(query_traces(&url).unwrap(), "{}");
+    assert!(matches!(
+        query_traces(&url),
+        Err(ureq::Error::StatusCode(500))
+    ));
+    worker.join().unwrap();
+}
+
+#[test]
+fn jaeger_child_drops_inherited_exporter_settings() {
+    const TEST: &str = "jaeger_child_drops_inherited_exporter_settings";
+    const STAGE: &str = "VILICUS_TEST_OTEL_STAGE";
+    const KEYS: [&str; 4] = [
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_COMPRESSION",
+        "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+    ];
+    // Simulate a developer shell without changing this process's environment.
+    let status = match std::env::var(STAGE).as_deref() {
+        Ok("clean") => {
+            for key in KEYS {
+                assert!(std::env::var_os(key).is_none(), "{key}");
+            }
+            return;
+        }
+        Ok("shell") => otel::test_command(TEST).env(STAGE, "clean").status(),
+        _ => std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(STAGE, "shell")
+            .envs(KEYS.map(|key| (key, "fixture")))
+            .status(),
+    };
+    assert!(status.unwrap().success());
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn otel_e2e() {
+    use testcontainers::{core::IntoContainerPort, runners::SyncRunner};
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    if std::env::var_os("VILICUS_TEST_JAEGER_CHILD").is_none() {
+        let status = otel::test_command("otel_e2e")
+            .arg("--ignored")
+            .env("VILICUS_TEST_JAEGER_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let container = jaeger().start().unwrap();
     let port = |p: u16| container.get_host_port_ipv4(p.tcp()).unwrap();
     let ui = format!("http://127.0.0.1:{}", port(16686));
     let start = (OffsetDateTime::now_utc() - time::Duration::seconds(5))
@@ -191,15 +300,7 @@ fn otel_e2e() {
         let url = format!(
             "{ui}/api/v3/traces?query.service_name=vilicus&query.num_traces=100&query.start_time_min={start}&query.start_time_max={end}"
         );
-        let raw = ureq::get(&url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(4)))
-            .build()
-            .call()
-            .unwrap()
-            .body_mut()
-            .read_to_string()
-            .unwrap();
+        let raw = query_traces(&url).unwrap();
         assert!(!raw.contains("private-otel-canary"));
         let rows: Vec<serde_json::Value> = raw
             .lines()

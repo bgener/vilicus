@@ -1,10 +1,12 @@
 # Signed updates
 
-Each Windows background part checks GitHub Releases independently. The publisher signs the
+Windows and macOS background processes check GitHub Releases independently. The publisher signs the
 executable's identity and contents in `vilicus-release.json`. A published mark alone cannot
 authorize an update.
 
-## What is checked
+See [macOS](#macos) for its separate signed asset and handover.
+
+## Windows checks
 
 1. Download [the latest stable release manifest](https://github.com/drussilla/vilicus/releases/latest/download/vilicus-release.json)
    over HTTPS. Verify the signature against the publisher keys compiled into the running
@@ -20,6 +22,67 @@ authorize an update.
 5. [Install at a quiet moment](installation.md#updates). Keep the manifest next to the new
    executable. A rollback may leave a stale manifest beside the restored executable.
    The next check always fetches a fresh copy from GitHub.
+
+## macOS
+
+The Mac helper requests `vilicus-release-macos.json` from the same latest stable
+release. The original manifest must never contain a Mac entry because existing
+clients reject an unknown OS anywhere in the payload. The signing tool rejects
+mixed manifests. The Mac manifest uses the same keys, envelope, build IDs and
+verification rules, with two entries named `vilicus` for `macos/arm64` and `macos/x64`.
+It covers the final code-signed bytes. With a trusted checkout, verify an extracted
+Apple silicon download from the repository root (substitute `x64` for Intel).
+
+```sh
+cargo run --locked -p vilicus-release -- verify "$HOME/Applications/Vilicus/vilicus-release-macos.json" \
+  --file "macos/arm64=$HOME/Applications/Vilicus/vilicus"
+```
+
+Only published builds check automatically. The updater looks for
+`vilicus-<build>-macos-<arch>.zip`, reads only the root executable, and checks its
+Mach-O CPU type, size, hash, stamp and published mark. After 30 seconds without
+session input it rechecks the candidate and the installed file's identity, verifies
+the macOS signature and runs `build-info`. An atomic rename retains the previous
+binary as a hard link until the replacement helper starts. The helper uses `exec`
+so its options and launchd job survive. If `exec` fails, it restores the old file
+and retries with the old helper. There is no post-launch crash trial on macOS.
+The window checks the installed file against the publisher signature before
+restarting. A missing or invalid manifest cannot authorize an update.
+
+### Preparing Mac downloads
+
+The release workflow cross-builds Intel on an Apple silicon runner and runs the
+native binary. Without Apple credentials, both executables have ad-hoc code
+signatures. These are **not notarized**. To enable [Developer ID signing and
+notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution),
+configure all of the following settings together on the trusted repository.
+
+| GitHub Actions setting | Value |
+| --- | --- |
+| Variable `MACOS_DEVELOPER_ID` | Full `Developer ID Application: … (TEAMID)` identity |
+| Secrets `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` | Base64 PKCS#12 certificate and private key, and its password |
+| Secret `MACOS_NOTARY_KEY` | Base64 App Store Connect team API private key (.p8) |
+| Variables `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_ISSUER` | API key ID and issuer UUID |
+
+The Apple step uses a temporary keychain, hardened runtime, timestamp and
+`notarytool`. It must receive an Accepted response for each archive. The
+standalone executable has no stapled ticket. Keep access to the signing jobs
+restricted to trusted release code and protect build tags. Never add keys to git.
+
+For offline Vilicus publisher signing, run **Checked release archives** on the
+reviewed commit. Supply `build_id` as `YYYYMMDDTHHMMSSZ-<commit>` and select
+`macos_only` if you already have the other packages. Download the `macos`
+artifact into a new directory. Use PowerShell 7 from that same trusted checkout.
+
+```powershell
+cargo build --locked -p vilicus-release
+./scripts/sign-macos.ps1 -Build $id -Packages ./packages -Tool ./target/debug/vilicus-release.exe -SigningKeyFile $HOME/vilicus-signing.key
+```
+
+Set `$id` to the workflow's build ID. The script verifies both binaries, signs a
+single Mac manifest, checks it with the compiled publisher keys and puts it into
+both ZIPs. Attach both ZIPs and the standalone Mac manifest to the stable release
+alongside the original assets. Generate checksums after signing.
 
 ## Moving from machine-to-machine updates
 
@@ -63,7 +126,7 @@ The manifest inside `payload`:
   ignores signatures by keys it doesn't know, which allows rotating keys. A signature by a
   trusted key that doesn't verify rejects the whole envelope.
 - Envelopes larger than 64 KiB are rejected.
-- `os` is `windows` or `linux`, and `arch` is `arm64` or `x64`.
+- `os` is `windows` or `linux` in the original manifest and `macos` in its own manifest. `arch` is `arm64` or `x64`.
 
 **This format is a cross-version contract, like protocol version 1.** Other builds read what
 this one writes:
@@ -105,9 +168,13 @@ Add fields only in a way older readers ignore. A different signing scheme needs 
   3. It checks the manifest against the keys in `publisher-keys.txt`, and fails if the key isn't
      one of them.
   4. It copies the manifest into each `dist\<arch>\`.
-- **GitHub (tag `build-…`):** the `sign` job of `release-build.yml` runs after the three
+
+  Only the signing tool gets `VILICUS_SIGNING_KEY`: the script takes it out of the environment
+  while it builds, because a build runs code of every dependency. The `sign` job builds the tool
+  in a step of its own for the same reason.
+- **GitHub (tag `build-…`):** the `sign` job of `release-build.yml` runs after all five
   packages are built.
-  1. It signs one manifest naming the Windows x64, Windows ARM64 and Linux x64 binaries.
+  1. It signs the Windows/Linux manifest and the separate macOS manifest.
   2. It checks the manifest the same way.
   3. It adds the manifest to each archive and uploads it beside them (artifact
      `signed-release`).
