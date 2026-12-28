@@ -38,6 +38,11 @@ pub struct FeedView {
 }
 
 impl FeedView {
+    /// Whether a reply is typed or on its way.
+    pub fn has_draft(&self) -> bool {
+        !self.sending.is_empty() || self.replies.values().any(|text| !text.trim().is_empty())
+    }
+
     /// The app sent a `Reply` for entry `id` to `machine` as `request`.
     pub fn track(&mut self, machine: usize, request: RequestId, id: Uuid) {
         self.pending.push((machine, request, id));
@@ -833,6 +838,21 @@ mod tests {
             matches!(actions.as_slice(), [FeedAction::Reply { text, .. }] if text == "yes"),
             "{actions:?}"
         );
+    }
+
+    #[test]
+    fn a_typed_or_sent_reply_is_a_draft() {
+        let id = Uuid::from_u128(7);
+        let mut view = FeedView::default();
+        assert!(!view.has_draft());
+        // Drawing the field alone leaves an empty text.
+        view.replies.insert(id, " ".into());
+        assert!(!view.has_draft());
+        view.replies.insert(id, "yes".into());
+        assert!(view.has_draft());
+        view.replies.clear();
+        view.sending.insert(id);
+        assert!(view.has_draft());
     }
 
     #[test]

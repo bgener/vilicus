@@ -10,17 +10,20 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use vilicus_build::{Arch, Build, BuildId};
 use vilicus_protocol::{FailedUpdate, UPDATE_MAX_SIZE};
 use vilicus_release::{Keys, Manifest, WINDOWS};
 
-use crate::{config::write_atomic, hub::Hub, log};
+use crate::{
+    config::{self, write_atomic},
+    hub::Hub,
+    log,
+};
 
 /// The largest file the helper accepts: 200 MiB ([`UPDATE_MAX_SIZE`]).
 pub const MAX_SIZE: u64 = UPDATE_MAX_SIZE;
@@ -43,6 +46,9 @@ pub struct UpdateConfig {
     /// The publisher keys a release manifest must be signed by ([`Keys::publisher`] unless a
     /// test sets its own). With none, every update is refused.
     pub keys: Keys,
+    /// The `helper.toml` with the "Update automatically" switch, read again for every decision.
+    /// `None` (tests): on.
+    pub settings: Option<PathBuf>,
     /// The TOML list of builds that failed here (see [`read_failed`]).
     pub failed_file: PathBuf,
     /// A test hook: when set, a checked file is handed to it and nothing is installed.
@@ -63,11 +69,18 @@ impl UpdateConfig {
             build,
             arch,
             keys: Keys::publisher(),
+            settings: None,
             failed_file,
             on_checked: None,
             quiet: QUIET,
             on_placed: None,
         }
+    }
+
+    /// Whether updates may install themselves now. Not while the switch can't be read: it may
+    /// be off.
+    fn automatic(&self) -> bool {
+        (self.settings.as_deref()).is_none_or(|file| config::auto_update(file).unwrap_or(false))
     }
 }
 
@@ -102,36 +115,267 @@ pub(crate) fn start(hub: Arc<Hub>) {
     {
         return;
     }
-    let started = thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("release-check".into())
         .spawn(move || {
             use crate::signal::{Signal, Waiter};
             // A local signal wakes the same worker for a manual check.
-            let wake = Waiter::new(&[Signal::CheckUpdates]).inspect_err(|e| {
+            let waiter = Waiter::new(&[Signal::CheckUpdates]).inspect_err(|e| {
                 log::line(format!("update: manual check unavailable: {e}"));
             });
-            let interval = Duration::from_secs(6 * 60 * 60);
-            loop {
-                if let Err(e) = check_release(&hub, |name, limit| download(name, limit, 300)) {
-                    log::line(format!("update: GitHub release check failed: {e:#}"));
+            let wait = |timeout| match &waiter {
+                Ok(waiter) => match waiter.wait(Some(timeout)) {
+                    Some(_) => Wake::Asked,
+                    None => Wake::Timeout,
+                },
+                Err(_) => {
+                    std::thread::sleep(timeout);
+                    Wake::Timeout
                 }
-                match &wake {
-                    Ok(waiter) => {
-                        waiter.wait(Some(interval));
-                    }
-                    Err(_) => thread::sleep(interval),
-                }
-            }
+            };
+            Checker::new(&hub, wait, download).run();
         });
     if let Err(e) = started {
         log::line(format!("update: couldn't start release checks: {e}"));
     }
 }
 
+/// How often the worker looks for a new release. Without one, a check fetches only the small
+/// signed manifest.
+pub const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// The most timed checks that leave a failing build alone before the next try: about an hour.
+const MAX_SKIPPED: u32 = 60;
+/// While checks keep failing (offline), one log line per this many failures.
+const LOG_EVERY: u32 = 60;
+
+/// Why a check runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The start or the timer: only while [`UpdateConfig::settings`] allows it.
+    Automatic,
+    /// Someone asked for it in Settings: also with automatic updates off.
+    Asked,
+}
+
+/// Why the worker's wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    Timeout,
+    /// Someone asked for a check in Settings.
+    Asked,
+    /// The end of a test.
+    Stop,
+}
+
+/// What a check that didn't fail came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Nothing was installed.
+    Nothing,
+    /// The new build is at the exe's path and runs from the next start.
+    Placed,
+}
+
+/// A build whose download, check or install failed here, and may work later (a release still
+/// being published, a full disk). A build that failed to run is in the failed list instead.
+struct Failing {
+    build: BuildId,
+    times: u32,
+    /// How many more timed checks leave it alone.
+    skip: u32,
+}
+
+/// The release worker: `wait` sleeps until a timeout or a request, `fetch` downloads an asset
+/// of the latest release (its name and size limit). It does one thing at a time, so checks
+/// never overlap and a build waiting for a quiet moment isn't fetched again.
+pub struct Checker<'a, W, F> {
+    hub: &'a Hub,
+    wait: W,
+    fetch: F,
+    failing: Option<Failing>,
+    /// The build already put in place that only a restart will run.
+    placed: Option<BuildId>,
+    stopped: bool,
+}
+
+impl<'a, W, F> Checker<'a, W, F>
+where
+    W: FnMut(Duration) -> Wake,
+    F: FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
+{
+    pub fn new(hub: &'a Hub, wait: W, fetch: F) -> Self {
+        Checker {
+            hub,
+            wait,
+            fetch,
+            failing: None,
+            placed: None,
+            stopped: false,
+        }
+    }
+
+    /// Checks at once, then every [`CHECK_EVERY`] and whenever someone asks. The time starts
+    /// when the check before is over.
+    pub fn run(&mut self) {
+        let mut trigger = Trigger::Automatic;
+        let mut failures = 0u32;
+        loop {
+            match self.check(trigger) {
+                Ok(()) => failures = 0,
+                Err(e) => {
+                    if trigger == Trigger::Asked || failures.is_multiple_of(LOG_EVERY) {
+                        log::line(format!("update: GitHub release check failed: {e:#}"));
+                    }
+                    failures = failures.wrapping_add(1);
+                }
+            }
+            if self.stopped {
+                return;
+            }
+            trigger = match (self.wait)(CHECK_EVERY) {
+                Wake::Timeout => Trigger::Automatic,
+                Wake::Asked => Trigger::Asked,
+                Wake::Stop => return,
+            };
+        }
+    }
+
+    /// One blocking check. Fetch the small signed manifest first. Only the matching
+    /// archive for a wanted build is requested.
+    pub fn check(&mut self, trigger: Trigger) -> anyhow::Result<()> {
+        let Some(cfg) = self.hub.update_config() else {
+            return Ok(());
+        };
+        let Some(running) = &cfg.build else {
+            return Ok(());
+        };
+        if cfg.keys.is_empty() || (cfg.own.is_none() && cfg.on_checked.is_none()) {
+            return Ok(());
+        }
+        if trigger == Trigger::Automatic && !cfg.automatic() {
+            return Ok(());
+        }
+
+        let (text, manifest, build) = fetch_manifest(&cfg.keys, &mut self.fetch)?;
+        if unwanted(cfg, &running.id, &build).is_some() || self.placed.as_ref() == Some(&build) {
+            return Ok(());
+        }
+        if self.failing.as_ref().is_some_and(|f| f.build != build) {
+            self.failing = None;
+        }
+        if trigger == Trigger::Automatic
+            && let Some(failing) = &mut self.failing
+            && failing.skip > 0
+        {
+            failing.skip -= 1;
+            return Ok(());
+        }
+        match self.update(cfg, trigger, text, &manifest, &build) {
+            Ok(outcome) => {
+                self.failing = None;
+                if outcome == Outcome::Placed {
+                    self.placed = Some(build);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // 1, 3, 7, ... checks: a build that can't be installed isn't downloaded again
+                // every minute.
+                let times = self.failing.take().map_or(1, |f| f.times.saturating_add(1));
+                let skip = 1u32
+                    .checked_shl(times)
+                    .map_or(MAX_SKIPPED, |n| (n - 1).min(MAX_SKIPPED));
+                self.failing = Some(Failing { build, times, skip });
+                Err(e)
+            }
+        }
+    }
+
+    /// Downloads, checks and installs `build`, which `manifest` (`text`) offers.
+    fn update(
+        &mut self,
+        cfg: &UpdateConfig,
+        trigger: Trigger,
+        text: String,
+        manifest: &Manifest,
+        build: &BuildId,
+    ) -> anyhow::Result<Outcome> {
+        let (os, binary) = if cfg!(target_os = "macos") {
+            (vilicus_release::MACOS, "vilicus")
+        } else {
+            (WINDOWS, "vilicus.exe")
+        };
+        let entry = manifest
+            .entry(os, cfg.arch)
+            .context("no release for this processor")?;
+        ensure!(
+            entry.name == binary && (1..=MAX_SIZE).contains(&entry.size),
+            "invalid release file"
+        );
+        let name = format!("vilicus-{}-{os}-{}.zip", build.as_str(), cfg.arch.as_str());
+        log::line(format!("update: downloading {name}"));
+        let archive =
+            (self.fetch)(&name, MAX_SIZE).with_context(|| format!("downloading {name}"))?;
+        let temp = stage(cfg, manifest, entry.size, binary, archive)?;
+        let checked = Checked {
+            build: build.clone(),
+            temp,
+            manifest: text,
+        };
+        log::line(format!("update: build {} checked", checked.build.short()));
+        if let Some(hook) = &cfg.on_checked {
+            hook(checked);
+            return Ok(Outcome::Nothing);
+        }
+        if !self.quiet_moment(cfg, trigger, build) {
+            remove_temp(&checked.temp);
+            return Ok(Outcome::Nothing);
+        }
+        install(self.hub, cfg, checked)
+    }
+
+    /// Returns true once no session has had input for [`UpdateConfig::quiet`], looking every
+    /// `min(1 s, quiet / 4)`: every input starts the wait again. False if the update must not be
+    /// installed any more: automatic updates were turned off, and nobody asked for this one.
+    fn quiet_moment(&mut self, cfg: &UpdateConfig, mut trigger: Trigger, build: &BuildId) -> bool {
+        let short = build.short();
+        log::line(format!(
+            "update: build {short} waits until no session has had input for {} s",
+            cfg.quiet.as_secs_f32()
+        ));
+        let poll = (cfg.quiet / 4).min(Duration::from_secs(1));
+        loop {
+            // Last thing before the install, too: turning the switch off stops a waiting update.
+            if trigger == Trigger::Automatic && !cfg.automatic() {
+                log::line(format!(
+                    "update: build {short} discarded: automatic updates are off"
+                ));
+                return false;
+            }
+            if self.hub.idle_for() >= cfg.quiet {
+                return true;
+            }
+            match (self.wait)(poll) {
+                Wake::Timeout => {}
+                Wake::Asked => trigger = Trigger::Asked,
+                Wake::Stop => {
+                    self.stopped = true;
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// GitHub resolves this path to the latest published stable release. Asset names are
 /// fixed or derived from the verified build id and our own architecture. If a release
 /// changes during a download, a missing or mismatched asset fails the check.
-fn download(name: &str, limit: u64, timeout_secs: u64) -> anyhow::Result<Vec<u8>> {
+fn download(name: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let small = limit <= vilicus_release::MAX_ENVELOPE as u64;
+    download_within(name, limit, if small { 30 } else { 300 })
+}
+
+fn download_within(name: &str, limit: u64, timeout_secs: u64) -> anyhow::Result<Vec<u8>> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     const LATEST: &str = "https://github.com/drussilla/vilicus/releases/latest/download";
     #[cfg(windows)]
@@ -179,8 +423,7 @@ fn download(name: &str, limit: u64, timeout_secs: u64) -> anyhow::Result<Vec<u8>
 /// Read-only check for desktop Settings. The background worker always verifies
 /// the release again before installing. The window never supplies a URL or file.
 pub fn latest_build() -> anyhow::Result<BuildId> {
-    let (_, manifest, build) =
-        fetch_manifest(&Keys::publisher(), |name, limit| download(name, limit, 30))?;
+    let (_, manifest, build) = fetch_manifest(&Keys::publisher(), download)?;
     let os = release_os().context("No release for this platform")?;
     ensure!(
         manifest.entry(os, Arch::current()).is_some(),
@@ -225,56 +468,6 @@ fn fetch_manifest(
         .manifest;
     let build = BuildId::parse(&manifest.build).context("invalid release build id")?;
     Ok((text, manifest, build))
-}
-
-/// One blocking check. Fetch the small signed manifest first. Only the matching
-/// archive for a wanted build is requested. Tests supply in-memory assets.
-pub fn check_release(
-    hub: &Hub,
-    mut fetch: impl FnMut(&str, u64) -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<()> {
-    let Some(cfg) = hub.update_config() else {
-        return Ok(());
-    };
-    let Some(running) = &cfg.build else {
-        return Ok(());
-    };
-    if cfg.keys.is_empty() || (cfg.own.is_none() && cfg.on_checked.is_none()) {
-        return Ok(());
-    }
-
-    let (text, manifest, build) = fetch_manifest(&cfg.keys, &mut fetch)?;
-    if unwanted(cfg, &running.id, &build).is_some() {
-        return Ok(());
-    }
-    let (os, binary) = if cfg!(target_os = "macos") {
-        (vilicus_release::MACOS, "vilicus")
-    } else {
-        (WINDOWS, "vilicus.exe")
-    };
-    let entry = manifest
-        .entry(os, cfg.arch)
-        .context("no release for this processor")?;
-    ensure!(
-        entry.name == binary && (1..=MAX_SIZE).contains(&entry.size),
-        "invalid release file"
-    );
-    let name = format!("vilicus-{}-{os}-{}.zip", build.as_str(), cfg.arch.as_str());
-    log::line(format!("update: downloading {name}"));
-    let archive = fetch(&name, MAX_SIZE).with_context(|| format!("downloading {name}"))?;
-    let temp = stage(cfg, &manifest, entry.size, binary, archive)?;
-    let checked = Checked {
-        build,
-        temp,
-        manifest: text,
-    };
-    log::line(format!("update: build {} checked", checked.build.short()));
-    if let Some(hook) = &cfg.on_checked {
-        hook(checked);
-    } else {
-        install(hub, checked);
-    }
-    Ok(())
 }
 
 /// Never extract paths from an archive. Copy only the expected root file, with
@@ -355,23 +548,12 @@ fn remove_temp(temp: &Path) {
     }
 }
 
-/// Waits for a quiet moment, puts the file in place and hands over.
-fn install(hub: &Hub, checked: Checked) {
-    let Some(cfg) = hub.update_config() else {
-        return;
-    };
+/// Puts the checked file in place and hands over. Returns only when no other process took over.
+fn install(hub: &Hub, cfg: &UpdateConfig, checked: Checked) -> anyhow::Result<Outcome> {
     let short = checked.build.short();
-    log::line(format!(
-        "update: build {short} waits until no session has had input for {} s",
-        cfg.quiet.as_secs_f32()
-    ));
-    wait_quiet(hub, cfg.quiet);
     let Some(own) = cfg.own.as_ref() else {
-        log::line(format!(
-            "update: build {short} discarded: no handle on the running exe"
-        ));
         remove_temp(&checked.temp);
-        return;
+        bail!("build {short} discarded: no handle on the running exe");
     };
     #[cfg(target_os = "macos")]
     let result = macos::replace(cfg, own, &checked);
@@ -380,11 +562,8 @@ fn install(hub: &Hub, checked: Checked) {
     let placed = match result {
         Ok(placed) => placed,
         Err(e) => {
-            log::line(format!(
-                "update: couldn't put build {short} in place: {e}; discarded"
-            ));
             remove_temp(&checked.temp);
-            return;
+            return Err(e).with_context(|| format!("putting build {short} in place; discarded"));
         }
     };
     log::line(format!(
@@ -393,12 +572,12 @@ fn install(hub: &Hub, checked: Checked) {
         placed.last_good.display()
     ));
     write_manifest(&cfg.exe, &checked.manifest);
-    match &cfg.on_placed {
-        Some(hand_over) => hand_over(hub, placed, checked.build),
-        None => {
-            log::line(format!("update: build {short} runs from the next start"));
-        }
-    }
+    let Some(hand_over) = &cfg.on_placed else {
+        log::line(format!("update: build {short} runs from the next start"));
+        return Ok(Outcome::Placed);
+    };
+    hand_over(hub, placed, checked.build);
+    bail!("build {short} couldn't take over")
 }
 
 /// Writes the signed release manifest of the build now at `exe` next to it
@@ -408,15 +587,6 @@ pub fn write_manifest(exe: &Path, manifest: &str) {
     let path = exe.with_file_name(manifest_name());
     if let Err(e) = write_atomic(&path, manifest) {
         log::line(format!("update: can't write {}: {e}", path.display()));
-    }
-}
-
-/// Returns once no session has had input for `quiet`, looking every `min(1 s, quiet / 4)`.
-/// Every input starts the wait again.
-fn wait_quiet(hub: &Hub, quiet: Duration) {
-    let poll = (quiet / 4).min(Duration::from_secs(1));
-    while hub.idle_for() < quiet {
-        thread::sleep(poll);
     }
 }
 
