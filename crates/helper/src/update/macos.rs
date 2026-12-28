@@ -14,6 +14,7 @@ pub(crate) fn configuration(exe: &Path) -> Option<UpdateConfig> {
     let failed = crate::config::config_dir().join("update-failed.toml");
     let mut cfg = UpdateConfig::new(exe.clone(), Some(build), Arch::current(), failed);
     cfg.own = File::open(&exe).ok();
+    cfg.settings = Some(crate::config::config_file());
     cfg.on_placed = Some(Arc::new(relaunch));
     Some(cfg)
 }
@@ -223,15 +224,26 @@ int main(void) {{ puts("{new} published {}"); return 0; }}
             update: Some(cfg),
             ..Default::default()
         });
-        let result = check_release(&hub, |name, _| {
-            if name == MACOS_FILE_NAME {
-                return Ok(manifest.as_bytes().to_vec());
-            }
-            assert_eq!(name, format!("vilicus-{new}-macos-{}.zip", arch.as_str()));
-            Ok(archive.clone())
-        });
+        let result = Checker::new(
+            &hub,
+            |_| Wake::Stop,
+            |name: &str, _| {
+                if name == MACOS_FILE_NAME {
+                    return Ok(manifest.as_bytes().to_vec());
+                }
+                assert_eq!(name, format!("vilicus-{new}-macos-{}.zip", arch.as_str()));
+                Ok(archive.clone())
+            },
+        )
+        .check(Trigger::Automatic);
         hub.shutdown();
-        result.unwrap();
+        // The hook above returns, as a hand-over that failed does.
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("couldn't take over")
+        );
         let (placed, id) = received.try_recv().unwrap();
         assert_eq!(id.as_str(), new);
         assert_eq!(fs::read(placed.last_good).unwrap(), b"old");

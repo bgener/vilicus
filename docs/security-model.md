@@ -41,7 +41,8 @@ Notes:
 ## Updates (Windows)
 
 Each Windows and published macOS background part checks the latest published release of `drussilla/vilicus` over
-HTTPS. These requests use no GitHub credentials. GitHub and its asset servers can see the
+HTTPS, at startup and every minute, unless [automatic updates](installation.md#updates) are off.
+These requests use no GitHub credentials. GitHub and its asset servers can see the
 requesting IP address and the requested asset, including the architecture for a ZIP download.
 The helper rejects executable transfers from windows and network members.
 

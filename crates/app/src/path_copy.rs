@@ -43,6 +43,11 @@ impl PathCopy {
         self.lookup = Some(Lookup { path, machine, at });
     }
 
+    /// Whether a path is still looked up.
+    pub fn is_busy(&self) -> bool {
+        self.lookup.is_some()
+    }
+
     pub fn client_reset(&mut self) {
         self.lookup = None;
     }
