@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use vilicus_protocol::{
     AgentProvider, FeedAuthor, FeedEntry, FeedKind, FeedSession, MessageFrom, NeedsYouNote,
-    NeedsYouState, NewEntry, Uuid,
+    NeedsYouState, NewEntry, Uuid, session_name,
 };
 
 use crate::{
@@ -491,7 +491,7 @@ pub fn check(entry: NewEntry) -> Result<NewEntry, String> {
             return Err("A link must be at most 2,000 characters".into());
         }
     }
-    let task = entry.task.map(|t| check_name("Task", &t)).transpose()?;
+    let task = entry.task.map(|t| check_name("Session", &t)).transpose()?;
     let project = (entry.project)
         .map(|p| check_name("Project", &p))
         .transpose()?;
@@ -594,9 +594,9 @@ pub(crate) fn failure(
     }
 }
 
-/// A session by its task, quoted, or `a Claude session` (`A …` at the start of a sentence).
+/// A session by its name, quoted, or `a Claude session` (`A …` at the start of a sentence).
 fn named(provider: AgentProvider, task: Option<&str>, starts: bool) -> String {
-    match (task, starts) {
+    match (session_name(task), starts) {
         (Some(task), _) => format!("\"{task}\""),
         (None, true) => format!("A {provider:?} session"),
         (None, false) => format!("a {provider:?} session"),
@@ -708,10 +708,10 @@ mod tests {
         // A task (and a project) of 1–40 characters.
         let mut task = new(FeedKind::Done, "done");
         task.task = Some("t".repeat(41));
-        assert_eq!(refused(task), "Task names must be 1–40 characters");
+        assert_eq!(refused(task), "Session names must be 1–40 characters");
         let mut empty = new(FeedKind::Done, "done");
         empty.task = Some(" ".into());
-        assert_eq!(refused(empty), "Task names must be 1–40 characters");
+        assert_eq!(refused(empty), "Session names must be 1–40 characters");
         let mut project = new(FeedKind::Done, "done");
         project.project = Some("p".repeat(41));
         assert_eq!(refused(project), "Project names must be 1–40 characters");

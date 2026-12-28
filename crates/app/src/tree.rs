@@ -1,4 +1,4 @@
-//! The merged project -> task -> session tree, built from every connected machine (§6.1, §6.6).
+//! The merged project -> session tree, built from every connected machine (§6.1, §6.6).
 //! Pure: no egui, no client locks while building; the sidebar draws a `Tree` it got from
 //! `build(&machine_views(client))`.
 
@@ -6,16 +6,14 @@ use std::collections::BTreeMap;
 
 use vilicus_build::{Build, BuildId};
 use vilicus_client::{
-    ClaudeInfo, ClaudeState, Client, ConnState, ControllerClaim, ControllerInfo, FailedUpdate,
-    FeedEntry, JoinProgress, JoinRequestInfo, NearbyMachine, ProjectInfo, SessionInfo, Uuid,
+    ClaudeInfo, ClaudeRole, ClaudeState, Client, ConnState, ControllerClaim, ControllerInfo,
+    FailedUpdate, FeedEntry, JoinProgress, JoinRequestInfo, NearbyMachine, ProjectInfo,
+    SessionInfo, Uuid,
 };
 
 use crate::theme;
 
 pub type Rgb = [u8; 3];
-
-/// Task name for a project session that has no task.
-pub const UNTITLED: &str = "Untitled";
 
 /// Swatches for new projects; all read well on `theme::SIDEBAR_BG`.
 pub const PALETTE: [Rgb; 8] = [
@@ -107,12 +105,6 @@ pub struct SessionRef {
 }
 
 #[derive(Clone, Debug)]
-pub struct TaskNode {
-    pub name: String,
-    pub sessions: Vec<SessionRef>,
-}
-
-#[derive(Clone, Debug)]
 pub struct ProjectNode {
     /// Trimmed, lower-cased name: what projects are merged by.
     pub key: String,
@@ -121,7 +113,8 @@ pub struct ProjectNode {
     pub color: Option<Rgb>,
     /// Connected machines with the projects feature that define it, in machine order.
     pub defined_on: Vec<(usize, ProjectInfo)>,
-    pub tasks: Vec<TaskNode>,
+    /// Its sessions on every machine, oldest first.
+    pub sessions: Vec<SessionRef>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -306,7 +299,7 @@ pub fn build(machines: &[MachineView]) -> Tree {
                 name: p.name.trim().to_string(),
                 color: parse_color(&p.color),
                 defined_on: Vec::new(),
-                tasks: Vec::new(),
+                sessions: Vec::new(),
             });
             node.defined_on.push((m, p.clone()));
         }
@@ -333,35 +326,15 @@ pub fn build(machines: &[MachineView]) -> Tree {
                     name: label.to_string(),
                     color: None,
                     defined_on: Vec::new(),
-                    tasks: Vec::new(),
+                    sessions: Vec::new(),
                 }),
             };
-            let task = info
-                .task
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or(UNTITLED);
-            match node.tasks.iter_mut().find(|t| t.name == task) {
-                Some(t) => t.sessions.push(r),
-                None => node.tasks.push(TaskNode {
-                    name: task.to_string(),
-                    sessions: vec![r],
-                }),
-            }
+            node.sessions.push(r);
         }
     }
 
     let finish = |mut n: ProjectNode| {
-        for t in &mut n.tasks {
-            t.sessions.sort_by_key(|s| (s.info.started_at, s.info.id));
-        }
-        n.tasks.sort_by_key(|t| {
-            (
-                t.sessions.first().map_or(u64::MAX, |s| s.info.started_at),
-                t.name.clone(),
-            )
-        });
+        n.sessions.sort_by_key(|s| (s.info.started_at, s.info.id));
         n
     };
     other.sort_by_key(|s| (s.info.started_at, s.info.id));
@@ -383,23 +356,10 @@ pub fn parse_color(s: &str) -> Option<Rgb> {
     Some([b(0)?, b(2)?, b(4)?])
 }
 
-/// The other tasks of a project (by key), sorted: where a session can move to.
-pub fn move_targets(tree: &Tree, project_key: &str, current_task: &str) -> Vec<String> {
-    let mut v: Vec<String> = tree
-        .projects
-        .iter()
-        .chain(&tree.unknown)
-        .find(|p| p.key == project_key)
-        .map(|p| {
-            p.tasks
-                .iter()
-                .map(|t| t.name.clone())
-                .filter(|n| n != current_task)
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
+/// Whether this is a project controller's session. Its name doesn't say: it can be renamed.
+pub fn is_controller(info: &SessionInfo) -> bool {
+    info.managed()
+        .is_some_and(|agent| agent.role == ClaudeRole::Controller)
 }
 
 #[cfg(test)]
@@ -602,12 +562,7 @@ mod tests {
     }
 
     fn count(t: &Tree) -> usize {
-        let n = |ps: &[ProjectNode]| -> usize {
-            ps.iter()
-                .flat_map(|p| &p.tasks)
-                .map(|t| t.sessions.len())
-                .sum()
-        };
+        let n = |ps: &[ProjectNode]| -> usize { ps.iter().map(|p| p.sessions.len()).sum() };
         n(&t.projects) + n(&t.unknown) + t.other.len()
     }
 
@@ -627,32 +582,41 @@ mod tests {
     }
 
     #[test]
-    fn one_task_spans_machines() {
+    fn a_projects_sessions_are_one_list_across_machines_and_names() {
+        let acme = || vec![pinfo("Acme", "#FF0000")];
+        let named = |name, at| sess(Some("Acme"), name, at);
         let t = build(&[
             machine(
                 "a",
                 true,
                 true,
-                vec![pinfo("Acme", "#FF0000")],
-                vec![sess(Some("Acme"), Some("Login bug"), 20)],
+                acme(),
+                vec![named(Some("Login bug"), 20), named(None, 15)],
             ),
-            machine(
-                "b",
-                true,
-                true,
-                vec![pinfo("Acme", "#FF0000")],
-                vec![sess(Some("Acme"), Some("Login bug"), 10)],
-            ),
+            machine("b", true, true, acme(), vec![named(Some("Login bug"), 10)]),
         ]);
-        let tasks = &t.projects[0].tasks;
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].name, "Login bug");
-        let order: Vec<(usize, u64)> = tasks[0]
-            .sessions
-            .iter()
-            .map(|s| (s.machine, s.info.started_at))
+        let order: Vec<_> = (t.projects[0].sessions.iter())
+            .map(|s| (s.machine, s.info.started_at, s.info.name()))
             .collect();
-        assert_eq!(order, [(1, 10), (0, 20)]);
+        assert_eq!(
+            order,
+            [
+                (1, 10, Some("Login bug")),
+                (0, 15, None),
+                (0, 20, Some("Login bug"))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_controller_is_known_by_its_role_whatever_its_name() {
+        let mut s = sess(Some("Acme"), Some("Release boss"), 1);
+        assert!(!is_controller(&s));
+        s.codex = Some(claude(ClaudeState::Idle, false));
+        assert!(!is_controller(&s), "a worker");
+        s.codex.as_mut().unwrap().role = ClaudeRole::Controller;
+        assert!(is_controller(&s));
+        assert!(!is_controller(&sess(Some("Acme"), Some("Controller"), 1)));
     }
 
     #[test]
@@ -672,7 +636,7 @@ mod tests {
         assert_eq!(t.unknown[0].name, "old-client");
         assert_eq!(t.unknown[0].color, None);
         assert!(t.unknown[0].defined_on.is_empty());
-        assert_eq!(t.projects[0].tasks[0].name, "Untitled");
+        assert_eq!(t.projects[0].sessions[0].info.name(), None);
         assert_eq!(t.other.len(), 1);
         assert_eq!(count(&t), 3);
     }
@@ -768,38 +732,12 @@ mod tests {
         )]);
         let names: Vec<&str> = t.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "beta"]);
-        let tasks: Vec<&str> = t.projects[0]
-            .tasks
-            .iter()
-            .map(|x| x.name.as_str())
-            .collect();
-        assert_eq!(tasks, ["early", "late"]);
-        let starts: Vec<u64> = t.projects[0].tasks[1]
-            .sessions
-            .iter()
+        let starts: Vec<u64> = (t.projects[0].sessions.iter())
             .map(|s| s.info.started_at)
             .collect();
-        assert_eq!(starts, [10, 30]);
+        assert_eq!(starts, [5, 10, 30]);
         let unk: Vec<&str> = t.unknown.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(unk, ["Cat", "zed"]);
-    }
-
-    #[test]
-    fn move_targets_offers_other_tasks_of_the_same_project_only() {
-        let t = build(&[machine(
-            "a",
-            true,
-            true,
-            vec![pinfo("A", "#FF0000"), pinfo("B", "#FF0000")],
-            vec![
-                sess(Some("A"), Some("one"), 1),
-                sess(Some("A"), Some("two"), 2),
-                sess(Some("A"), Some("three"), 3),
-                sess(Some("B"), Some("elsewhere"), 4),
-            ],
-        )]);
-        assert_eq!(move_targets(&t, "a", "two"), ["one", "three"]);
-        assert!(move_targets(&t, "nope", "x").is_empty());
     }
 
     #[test]

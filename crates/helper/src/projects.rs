@@ -24,7 +24,7 @@ pub fn key(name: &str) -> String {
 
 /// The trimmed name without its control and bidi control characters and line separators (see
 /// `network::strip_controls`: a name is part of one line, for the agents too), or an error if
-/// it isn't 1-40 characters. `what` is "Project" or "Task".
+/// it isn't 1-40 characters. `what` is "Project" or "Session".
 pub fn check_name(what: &str, name: &str) -> Result<String, String> {
     known_name(what, &strip_controls(name, false))
 }
@@ -40,15 +40,15 @@ pub(crate) fn known_name(what: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// The task names of Vilicus's own controllers' sessions.
+/// The names (`task` labels) Vilicus gives its own controllers' sessions when they start.
 pub const RESERVED_TASKS: [&str; 2] = ["Controller", "Root controller"];
 
-/// A task name for a session the user starts or renames: checked as [`check_name`] does, and
-/// none of [`RESERVED_TASKS`] (compared like task names).
+/// A name (`task` label) for a session that is started or renamed: checked as [`check_name`] does, and
+/// none of [`RESERVED_TASKS`] (compared like project names).
 pub fn check_task_name(name: &str) -> Result<String, String> {
-    let name = check_name("Task", name)?;
+    let name = check_name("Session", name)?;
     match RESERVED_TASKS.into_iter().find(|r| key(r) == key(&name)) {
-        Some(reserved) => Err(format!("{reserved} is a reserved task name")),
+        Some(reserved) => Err(format!("{reserved} is a reserved session name")),
         None => Ok(name),
     }
 }
@@ -352,8 +352,8 @@ mod tests {
         assert!(check_name("Task", &"a".repeat(41)).is_err());
         assert!(check_name("Project", &"é".repeat(40)).is_ok());
         assert_eq!(
-            check_name("Task", "").unwrap_err(),
-            "Task names must be 1–40 characters"
+            check_name("Session", "").unwrap_err(),
+            "Session names must be 1–40 characters"
         );
     }
 
@@ -399,11 +399,11 @@ mod tests {
     fn controllers_task_names_are_reserved() {
         assert_eq!(
             check_task_name(" root CONTROLLER"),
-            Err("Root controller is a reserved task name".into())
+            Err("Root controller is a reserved session name".into())
         );
         assert_eq!(
             check_task_name("controller "),
-            Err("Controller is a reserved task name".into())
+            Err("Controller is a reserved session name".into())
         );
         assert_eq!(check_task_name(" Controllers "), Ok("Controllers".into()));
         assert!(check_task_name("").is_err());

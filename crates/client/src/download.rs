@@ -395,7 +395,7 @@ fn task_folder(downloads: &Path, target: &FileTarget) -> io::Result<PathBuf> {
     for name in [
         "Vilicus".into(),
         component(target.project.as_deref().unwrap_or(""), "Other sessions"),
-        component(target.task.as_deref().unwrap_or(""), "No task"),
+        component(target.task.as_deref().unwrap_or(""), "Unnamed session"),
     ] {
         folder.push(name);
         match fs::create_dir(&folder) {
@@ -414,7 +414,7 @@ fn task_folder(downloads: &Path, target: &FileTarget) -> io::Result<PathBuf> {
         let redirected = meta.is_symlink();
         if redirected || !meta.is_dir() {
             return Err(io::Error::other(
-                "Download destination is not a local task folder",
+                "Download destination is not a local folder",
             ));
         }
     }

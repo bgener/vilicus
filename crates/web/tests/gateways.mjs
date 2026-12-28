@@ -238,3 +238,25 @@ test("immediate errors skip the delay and preserve a home pairing denial", async
   await assert.rejects(client.discover(), { origin: home, status: 401 });
   assert.ok(state.calls.includes(backup + "/api/fleet"));
 });
+
+test("the session list shows names, titles without one, and both for a shared name", () => {
+  const app = readFileSync(new URL("../static/app.js", import.meta.url), "utf8");
+  const from = app.indexOf("const ownName");
+  const names = app.slice(from, app.indexOf("const selected", from));
+  const listName = vm.runInNewContext(names + "\nlistName");
+  const session = (task, title, project = "Acme") => ({ task, title, project, command: "claude" });
+  const all = [
+    session("Review", "api"),
+    session("Review", "web", "acme "),
+    session("Review", "", "Acme"),
+    session("Review", "other", "Beta"),
+    session("Docs", "docs title"),
+    session(".", "untitled work"),
+    session(null, ""),
+    session(".", ""),
+  ];
+  assert.deepEqual(
+    all.map((s) => listName(s, all)),
+    ["Review · api", "Review · web", "Review", "Review", "Docs", "untitled work", "claude", "claude"],
+  );
+});

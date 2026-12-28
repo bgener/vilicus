@@ -59,11 +59,13 @@ can authorize an automatic update.
 ## Agents run with your permissions
 
 Claude Code and Codex sessions run as you, in the project's folder. By default, Vilicus starts
-the root controller, new Codex and Claude tasks, and workers started by controllers with their
+the root controller, new Codex and Claude sessions, and workers started by controllers with their
 provider's permission prompts **skipped** (`--dangerously-skip-permissions`, and for Codex
 `--dangerously-bypass-approvals-and-sandbox`, which also turns off its sandbox). Untick **Skip
-permissions** in the task form or the controller settings to keep the provider's own approvals.
-Controllers can start sessions and type into sessions of their project through `vilicus mcp`.
+permissions** in the new-session form or the controller settings to keep the provider's own approvals.
+Controllers can start, rename and type into sessions of their project through `vilicus mcp`;
+the root controller can rename any project's sessions, and a worker only itself and the sessions
+it started.
 See [agents](agents.md).
 
 ## What is stored

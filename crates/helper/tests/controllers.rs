@@ -1580,6 +1580,31 @@ fn a_controller_that_ends_comes_back_with_the_restart_message() {
 }
 
 #[test]
+fn a_renamed_controller_runs_on_and_its_name_outlives_a_restart() {
+    let rig = Rig::new("", timing(Duration::from_secs(600)));
+    rig.hub.set_controller(acme(true, "")).unwrap();
+    let first = rig.started(Some("Acme"), None, TIMEOUT);
+    state_until(&rig.hub, first, ClaudeState::Idle);
+    let name = |id| listed(&rig.hub, id).unwrap().task.unwrap();
+    assert_eq!(name(first), "Controller");
+    rig.hub.set_task(first, "Release boss").unwrap();
+    // Several checks of the supervisor later it is still the one that runs.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(rig.controller(Some("Acme")).session, Some(first));
+    assert_eq!(rig.hub.list().len(), 1, "no second controller");
+
+    assert!(rig.hub.write(first, b"/exit\r".to_vec()));
+    let second = rig.started(Some("Acme"), Some(first), TIMEOUT);
+    assert_eq!(name(second), "Release boss");
+    // Without a name again, the next one starts as "Controller".
+    state_until(&rig.hub, second, ClaudeState::Idle);
+    rig.hub.set_task(second, ".").unwrap();
+    assert!(rig.hub.write(second, b"/exit\r".to_vec()));
+    let third = rig.started(Some("Acme"), Some(second), TIMEOUT);
+    assert_eq!(name(third), "Controller");
+}
+
+#[test]
 fn after_3_restarts_in_10_minutes_it_gives_up() {
     let rig = Rig::new("--fake-die-after 0", timing(Duration::from_secs(60)));
     rig.hub.set_controller(acme(true, "Carry on.")).unwrap();
@@ -2263,8 +2288,8 @@ async fn check_first_run(provider: vilicus_protocol::AgentProvider) {
     for text in [
         "[Vilicus]",
         "+ Project",
-        "a project's + (a new task)",
-        "+ Session",
+        "a project's + (a new session)",
+        "Rename session…",
         "project controller",
         "Scheduler",
         "Every 30 minutes",

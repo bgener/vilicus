@@ -94,6 +94,13 @@ fn string(description: &str) -> Value {
     json!({"type": "string", "description": description})
 }
 
+/// The argument that names a session, and its name in earlier builds, still taken.
+fn session_name_fields(fields: &mut Value, description: &str) {
+    fields["name"] = string(description);
+    fields["task"] =
+        json!({"type": "string", "deprecated": true, "description": "Old name of `name`"});
+}
+
 fn session_id(description: &str) -> Value {
     string(&format!("{description}: its id, as list_sessions gives it"))
 }
@@ -408,6 +415,35 @@ fn text_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
 }
 
 /// String argument `name`, which must be given and not blank.
+/// The session name in `args`: `name`, or `task` as earlier builds called it; `None` when it is
+/// absent or blank.
+fn session_name_arg(args: &Value) -> Result<Option<String>, String> {
+    let given = |field| Ok::<_, String>(text_arg(args, field)?.map(|t| t.trim().to_owned()));
+    let name = match (given("name")?, given("task")?) {
+        (Some(name), Some(task)) if name != task => {
+            return Err("Give name only: task is its old name".into());
+        }
+        (name, task) => name.or(task),
+    };
+    Ok(name.filter(|name| !name.is_empty()))
+}
+
+/// `rename_session`, saying which sessions the caller may rename.
+fn rename_session_tool(which: &str) -> Value {
+    tool(
+        "rename_session",
+        &format!(
+            "Rename a session by its id. {which} Only that session changes, also when others \
+             have the same name. An empty name goes back to its program's title."
+        ),
+        json!({
+            "id": session_id("The session; default: your own"),
+            "name": string("The new name, at most 40 characters"),
+        }),
+        &["name"],
+    )
+}
+
 fn required_text(args: &Value, name: &str) -> Result<String, String> {
     (text_arg(args, name)?)
         .filter(|s| !s.trim().is_empty())

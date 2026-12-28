@@ -259,11 +259,11 @@ fn on_line(
             let mut result = rpc::initialized(&params);
             result["instructions"] = json!(match &server.role {
                 Role::Worker =>
-                    "Use read_diagnostics for hook or status problems. Use get_project for shared project context. Use start_session to delegate a task, list_sessions and read_session to follow your direct children, send to prompt them, and tell_controller to coordinate with the project controller.",
+                    "Use read_diagnostics for hook or status problems. Use get_project for shared project context. Use start_session to delegate a task, list_sessions and read_session to follow your direct children, send to prompt them, rename_session to name yourself or a child, and tell_controller to coordinate with the project controller.",
                 Role::Project(_) =>
-                    "Use read_diagnostics on the affected worker and on yourself for missing status or reports. Use get_project for the project description. Use list_sessions, start_session and send to coordinate project workers. Use list_schedules and create_schedule for persistent recurring prompts, set_task_repeat for worker repeats and tell_root to reach the root controller.",
+                    "Use read_diagnostics on the affected worker and on yourself for missing status or reports. Use get_project for the project description. Use list_sessions, start_session, send and rename_session to coordinate project workers. Use list_schedules and create_schedule for persistent recurring prompts, set_task_repeat for worker repeats and tell_root to reach the root controller.",
                 Role::Root =>
-                    "Use read_machine_logs to investigate slow or failed actions on a machine and read_diagnostics for session status or controller reporting problems. Route confirmed Vilicus defects to the project containing its source for a tested fix. Use list_projects for project descriptions. Use list_schedules, create_schedule, update_schedule, delete_schedule and run_schedule on your own controller or specify a project. Coordinate each project's work through tell_controller.",
+                    "Use read_machine_logs to investigate slow or failed actions on a machine and read_diagnostics for session status or controller reporting problems. Route confirmed Vilicus defects to the project containing its source for a tested fix. Use list_projects for project descriptions and rename_session to rename a session. Use list_schedules, create_schedule, update_schedule, delete_schedule and run_schedule on your own controller or specify a project. Coordinate each project's work through tell_controller.",
             });
             say(rpc::answer(&id, result));
         }

@@ -20,7 +20,7 @@ use vilicus_protocol::{
     AgentProvider, Allowance, ClaudeRole, ClaudeSpawn, ClaudeState, ControllerInfo,
     ControllerSettings, DesktopState, FeedAuthor, FeedEntry, FeedKind, JoinRequestInfo, MemberInfo,
     MessageFrom, NeedsYouNote, NewEntry, PeerMsg, ProjectInfo, SessionInfo, SessionStatus,
-    SessionTurns,
+    SessionTurns, session_name,
 };
 use vilicus_secure::NetworkKey;
 
@@ -1103,7 +1103,9 @@ impl Hub {
             }
             let credential = Uuid::new_v4();
             let id = crate::claude::mcp_session_id(credential);
-            let name = entry.task.clone().unwrap_or_else(|| entry.cwd.clone());
+            let name = session_name(entry.task.as_deref())
+                .unwrap_or(&entry.cwd)
+                .to_owned();
             let req = entry.request();
             if let Err(e) = self.spawn_session(credential, req, Some((old, &entry))) {
                 retry.extend([old, id]);
@@ -1652,8 +1654,9 @@ impl Hub {
         Ok(())
     }
 
-    /// Changes the task label of session `id`, which must be in a project. The controllers'
-    /// task names are refused.
+    /// Names session `id` (its `task` label): one in a project, or the root controller's. The
+    /// names Vilicus gives its controllers are refused; a controller keeps its role whatever
+    /// it is called. `.` (`UNNAMED_SESSION`) clears the name.
     pub fn set_task(&self, id: Uuid, task: &str) -> Result<(), String> {
         let task = check_task_name(task)?;
         let projects = self.projects.lock().unwrap();
@@ -1662,8 +1665,11 @@ impl Hub {
             .get(id)
             .ok_or_else(|| format!("unknown session {id}"))?;
         let (project, _) = session.labels();
-        if project.is_none() {
-            return Err("Only sessions in a project have a task".into());
+        let root = || {
+            (self.claude.as_ref()).is_some_and(|claude| claude.role(id) == Some(ClaudeRole::Root))
+        };
+        if project.is_none() && !root() {
+            return Err("Only sessions in a project can be renamed".into());
         }
         if let Some(claude) = &self.claude {
             claude.set_task(id, &task);
@@ -1675,7 +1681,7 @@ impl Hub {
             .unwrap()
             .observe(&session.info(), None)
         {
-            log::line(format!("Cannot save task label for restore: {e}"));
+            log::line(format!("Cannot save the session name for restore: {e}"));
         }
         self.changed(&projects);
         Ok(())
@@ -1800,7 +1806,7 @@ impl Hub {
                 .map_err(refused)?,
             // The root controller (`Root controller`, in its own folder) is in no project.
             None if task.is_some() && role != ClaudeRole::Root => {
-                return Err(refused("A task needs a project".into()));
+                return Err(refused("A session name needs a project".into()));
             }
             None => Start {
                 cwd,
@@ -1809,7 +1815,7 @@ impl Hub {
                 env: self.inherited().clone().unwrap_or_default(),
                 project: None,
                 task: task
-                    .map(|t| check_name("Task", &t))
+                    .map(|t| check_name("Session", &t))
                     .transpose()
                     .map_err(refused)?,
             },
@@ -2248,7 +2254,7 @@ impl Hub {
         reserved_ok: bool,
     ) -> Result<Start, String> {
         let task = match task {
-            Some(task) if reserved_ok => Some(check_name("Task", &task)?),
+            Some(task) if reserved_ok => Some(check_name("Session", &task)?),
             Some(task) => Some(check_task_name(&task)?),
             None => None,
         };
@@ -2865,13 +2871,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = TestHub::new(unused_direnv());
         let e = hub.spawn(request("", None, Some("Login bug"))).unwrap_err();
-        assert_eq!(e.to_string(), "A task needs a project");
+        assert_eq!(e.to_string(), "A session name needs a project");
         hub.set_project(project("Acme", dir.path(), false), None)
             .unwrap();
         let e = hub
             .spawn(request("", Some("Acme"), Some(&"a".repeat(41))))
             .unwrap_err();
-        assert_eq!(e.to_string(), "Task names must be 1–40 characters");
+        assert_eq!(e.to_string(), "Session names must be 1–40 characters");
         assert!(hub.list().is_empty());
     }
 
@@ -2975,7 +2981,7 @@ mod tests {
         let plain = hub.spawn(request("", None, None)).unwrap();
         assert_eq!(
             hub.set_task(plain.id, "Invoice export"),
-            Err("Only sessions in a project have a task".into())
+            Err("Only sessions in a project can be renamed".into())
         );
         assert_eq!(labels(&hub, plain.id), (None, None));
 
@@ -2986,7 +2992,7 @@ mod tests {
         assert_eq!(labels(&hub, s.id), some("Acme", "Invoice export"));
         assert_eq!(
             hub.set_task(s.id, ""),
-            Err("Task names must be 1–40 characters".into())
+            Err("Session names must be 1–40 characters".into())
         );
         assert_eq!(labels(&hub, s.id), some("Acme", "Invoice export"));
 

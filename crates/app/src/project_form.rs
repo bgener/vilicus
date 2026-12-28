@@ -1,8 +1,8 @@
 //! Projects from the sidebar: the "+ Project" / Edit form, the Remove
-//! confirmation, and the session menu's "Rename task…" and "Move to task…".
+//! confirmation, and the session menu's "Rename session…".
 //!
-//! What goes to which machine is worked out by pure functions (`save_ops`, `remove_ops`,
-//! `rename_ops`). The app sends the requests and hands their answers back through
+//! What goes to which machine is worked out by pure functions (`save_ops`,
+//! `remove_ops`). The app sends the requests and hands their answers back through
 //! `Dialogs::take_answers`, under the machine lock it already takes each frame. The dialogs
 //! draw from the `MachineView` copies and never lock a machine.
 
@@ -15,17 +15,17 @@ use eframe::egui::{
     self, Button, Color32, CursorIcon, Frame, Id, Key, Label, Margin, Modal, Modifiers, RichText,
     Sense, Stroke, StrokeKind, TextEdit, Ui, vec2,
 };
-use vilicus_client::{Client, Outcome, ProjectInfo, RequestId, Uuid};
+use vilicus_client::{Client, Outcome, ProjectInfo, RequestId, SessionInfo, UNNAMED_SESSION, Uuid};
 
 use crate::{
     controller_form::{self, ControllerRequest, RootDialog, Section},
     header,
     sidebar::{ERROR, entered},
     theme::{self, color},
-    tree::{self, MachineView, PALETTE, ProjectNode, Rgb, TaskNode, Tree},
+    tree::{self, MachineView, PALETTE, ProjectNode, Rgb, Tree},
 };
 
-/// Longest project or task name, in characters after trimming (the helper's rule).
+/// Longest project or session name, in characters after trimming (the helper's rule).
 const MAX_NAME: usize = 40;
 /// Why a machine can't take project changes: its helper predates projects.
 pub const OLD_HELPER: &str = "Update the helper to use projects here";
@@ -39,7 +39,7 @@ const MAX_ERROR_LINES: usize = 4;
 /// Room for the folder fields (about five machines) before they scroll.
 const FOLDERS_HEIGHT: f32 = 340.0;
 
-/// `name` trimmed, if it has 1–40 characters; else why not. `what` is "project" or "task".
+/// `name` trimmed, if it has 1–40 characters; else why not. `what` is "project" or "session".
 pub fn check_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
     let name = name.trim();
     match name.chars().count() {
@@ -88,18 +88,12 @@ pub enum ProjectAction {
 /// What a project session's menu asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionAction {
-    /// Relabel every session of task `task` in the project with key `project` as `to`, on
-    /// every connected machine that knows projects (`rename_ops`).
-    RenameTask {
-        project: String,
-        task: String,
-        to: String,
-    },
-    /// Move session `id` on `machine` to task `task` of its project.
-    MoveTo {
+    /// Name session `id` on `machine`; no other session changes. `name` is
+    /// [`UNNAMED_SESSION`] to show its program's title again.
+    Rename {
         machine: usize,
         id: Uuid,
-        task: String,
+        name: String,
     },
 }
 
@@ -429,31 +423,6 @@ pub fn remove_ops(node: &ProjectNode) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Rename task: every session of `task` on a connected machine that knows projects. Sessions
-/// on other machines keep the old name until renamed again from there.
-pub fn rename_ops(task: &TaskNode, machines: &[MachineView]) -> Vec<(usize, Uuid)> {
-    task.sessions
-        .iter()
-        .filter(|s| {
-            machines
-                .get(s.machine)
-                .is_some_and(|v| disabled_reason(v).is_none())
-        })
-        .map(|s| (s.machine, s.info.id))
-        .collect()
-}
-
-/// The task `task` of the project (or grey group) with key `project`.
-pub fn task_of<'a>(tree: &'a Tree, project: &str, task: &str) -> Option<&'a TaskNode> {
-    tree.projects
-        .iter()
-        .chain(&tree.unknown)
-        .find(|p| p.key == project)?
-        .tasks
-        .iter()
-        .find(|t| t.name == task)
-}
-
 /// Sends `op`; the request to wait for, with its machine.
 pub fn send(client: &Client, op: ProjectOp) -> (usize, RequestId) {
     match op {
@@ -470,13 +439,13 @@ pub fn send(client: &Client, op: ProjectOp) -> (usize, RequestId) {
     }
 }
 
-/// A request nobody waits for (rename, move, remove, or the Save of a form closed while it
+/// A request nobody waits for (rename, remove, or the Save of a form closed while it
 /// waited): its answer is still taken, and a failure shows at its machine.
 #[derive(Clone, Debug)]
 pub struct Background {
     pub machine: usize,
     pub request: RequestId,
-    /// What failed, for the message: e.g. "Couldn't rename task Login bug".
+    /// What failed, for the message: e.g. "Couldn't rename the session".
     pub what: String,
 }
 
@@ -1040,24 +1009,13 @@ pub fn show_remove(
     }
 }
 
-/// What the session menu's inline name field is for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LabelTarget {
-    /// "Rename task…": task `task` of the project with key `project`.
-    Rename { project: String, task: String },
-    /// "Move to task…" → "New task…": session `id` on `machine`, in the project with key
-    /// `project`.
-    NewTask {
-        project: String,
-        machine: usize,
-        id: Uuid,
-    },
-}
-
-/// The inline name field the session menu opens.
+/// The inline name field "Rename session…" opens, for one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabelEdit {
-    pub target: LabelTarget,
+    pub machine: usize,
+    pub id: Uuid,
+    /// Its name when the field opened; empty for a session without one.
+    before: String,
     pub text: String,
     /// Why the last submit sent nothing.
     pub error: Option<String>,
@@ -1066,79 +1024,47 @@ pub struct LabelEdit {
 }
 
 impl LabelEdit {
-    /// "Rename task…" of `task` in the project with key `project`; starts with its name.
-    pub fn rename(project: &str, task: &str) -> LabelEdit {
+    /// "Rename session…" of `info` on `machine`; starts with its name.
+    pub fn rename(machine: usize, info: &SessionInfo) -> LabelEdit {
+        let name = info.name().unwrap_or_default();
         LabelEdit {
-            target: LabelTarget::Rename {
-                project: project.to_owned(),
-                task: task.to_owned(),
-            },
-            text: task.to_owned(),
+            machine,
+            id: info.id,
+            before: name.to_owned(),
+            text: name.to_owned(),
             error: None,
             focus: true,
         }
     }
 
-    /// "New task…" for session `id` on `machine`, in the project with key `project`.
-    pub fn new_task(project: &str, machine: usize, id: Uuid) -> LabelEdit {
-        LabelEdit {
-            target: LabelTarget::NewTask {
-                project: project.to_owned(),
-                machine,
-                id,
-            },
-            text: String::new(),
-            error: None,
-            focus: true,
-        }
-    }
-
-    /// Whether this renames `task` of the project with key `project`.
-    pub fn renames(&self, project: &str, task: &str) -> bool {
-        matches!(&self.target, LabelTarget::Rename { project: p, task: t } if p == project && t == task)
-    }
-
-    /// Whether this moves session `id` on `machine`.
-    pub fn moves(&self, machine: usize, id: Uuid) -> bool {
-        matches!(self.target, LabelTarget::NewTask { machine: m, id: i, .. } if m == machine && i == id)
+    /// Whether this renames session `id` on `machine`.
+    pub fn renames(&self, machine: usize, id: Uuid) -> bool {
+        (self.machine, self.id) == (machine, id)
     }
 
     /// What submitting the text asks for (`None`: nothing changes), or why it can't.
     pub fn submit(&self) -> Result<Option<SessionAction>, String> {
-        let name = check_name("task", &self.text)?;
-        Ok(match &self.target {
-            LabelTarget::Rename { project, task } => {
-                (name != task).then(|| SessionAction::RenameTask {
-                    project: project.clone(),
-                    task: task.clone(),
-                    to: name.to_owned(),
-                })
+        let name = match self.text.trim() {
+            "" => "",
+            name => check_name("session", name)?,
+        };
+        Ok((name != self.before).then(|| SessionAction::Rename {
+            machine: self.machine,
+            id: self.id,
+            name: match name {
+                "" => UNNAMED_SESSION,
+                name => name,
             }
-            LabelTarget::NewTask { machine, id, .. } => Some(SessionAction::MoveTo {
-                machine: *machine,
-                id: *id,
-                task: name.to_owned(),
-            }),
-        })
+            .to_owned(),
+        }))
     }
 
-    /// Whether what it edits is still in the tree (another app may have renamed or moved it).
+    /// Whether its session is still in the tree.
     pub fn is_in(&self, tree: &Tree) -> bool {
-        match &self.target {
-            LabelTarget::Rename { project, task } => task_of(tree, project, task).is_some(),
-            LabelTarget::NewTask {
-                project,
-                machine,
-                id,
-            } => tree
-                .projects
-                .iter()
-                .chain(&tree.unknown)
-                .filter(|p| p.key == *project)
-                .flat_map(|p| &p.tasks)
-                .flat_map(|t| &t.sessions)
-                .any(|s| s.machine == *machine && s.info.id == *id),
-        }
+        (tree.projects.iter().chain(&tree.unknown))
+            .flat_map(|p| &p.sessions)
+            .chain(&tree.other)
+            .any(|s| self.renames(s.machine, s.info.id))
     }
 }
 
@@ -1150,13 +1076,9 @@ pub enum LabelReply {
     Close(Option<SessionAction>),
 }
 
-/// The inline name field, `indent` from the left: the name, Rename (or Move) and Cancel, and
+/// The inline name field, `indent` from the left: the name, Rename and Cancel, and
 /// why the name can't be used.
 pub fn label_field(ui: &mut Ui, edit: &mut LabelEdit, indent: i8) -> LabelReply {
-    let (hint, verb) = match edit.target {
-        LabelTarget::Rename { .. } => ("Task name", "Rename"),
-        LabelTarget::NewTask { .. } => ("New task name", "Move"),
-    };
     let (mut submit, mut cancel) = (false, false);
     Frame::new()
         .fill(color(theme::ITEM_HOVER))
@@ -1170,11 +1092,11 @@ pub fn label_field(ui: &mut Ui, edit: &mut LabelEdit, indent: i8) -> LabelReply 
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             // From what it edits, so it stays the same whatever is drawn around it.
-            let id = Id::unique(("label field", &edit.target));
+            let id = Id::unique(("label field", edit.machine, edit.id));
             let r = crate::privacy::edit(ui, &mut edit.text, |value| {
                 TextEdit::singleline(value)
                     .id(id)
-                    .hint_text(hint)
+                    .hint_text("Session name (empty: its title)")
                     .desired_width(f32::INFINITY)
             });
             if std::mem::take(&mut edit.focus) {
@@ -1183,7 +1105,7 @@ pub fn label_field(ui: &mut Ui, edit: &mut LabelEdit, indent: i8) -> LabelReply 
             submit |= entered(ui, &r);
             cancel |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
             ui.horizontal(|ui| {
-                submit |= ui.button(verb).clicked();
+                submit |= ui.button("Rename").clicked();
                 cancel |= ui.button("Cancel").clicked();
             });
             if let Some(e) = &edit.error {
@@ -1211,7 +1133,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::tree::{MachineView, ProjectNode, SessionRef, TaskNode, Tree};
+    use crate::tree::{MachineView, ProjectNode, SessionRef, Tree};
 
     fn machine(name: &str, online: bool, feature: bool) -> MachineView {
         MachineView {
@@ -1271,7 +1193,7 @@ mod tests {
             name: name.into(),
             color: Some([64, 196, 190]),
             defined_on,
-            tasks: Vec::new(),
+            sessions: Vec::new(),
         }
     }
 
@@ -1669,33 +1591,6 @@ mod tests {
     }
 
     #[test]
-    fn rename_ops_cover_every_featured_online_session_of_the_task() {
-        let machines = [
-            machine("a", true, true),
-            machine("offline", false, true),
-            machine("old helper", true, false),
-            machine("d", true, true),
-        ];
-        let task = TaskNode {
-            name: "Login bug".into(),
-            sessions: vec![
-                session(0, 1),
-                session(1, 2),
-                session(0, 3),
-                session(2, 4),
-                session(3, 5),
-                // A machine the list no longer has.
-                session(7, 6),
-            ],
-        };
-        let id = Uuid::from_u128;
-        assert_eq!(
-            rename_ops(&task, &machines),
-            [(0, id(1)), (0, id(3)), (3, id(5))]
-        );
-    }
-
-    #[test]
     fn remove_ops_one_per_defining_machine() {
         let acme = node(
             "Acme",
@@ -1946,10 +1841,10 @@ mod tests {
     }
 
     #[test]
-    fn rename_move_and_remove_failures_show_at_the_machine() {
+    fn rename_and_remove_failures_show_at_the_machine() {
         let mut d = Dialogs::default();
-        d.track(1, 5, "Couldn't rename task Login bug".into());
-        d.track(1, 6, "Couldn't rename task Login bug".into());
+        d.track(1, 5, "Couldn't rename the session".into());
+        d.track(1, 6, "Couldn't rename the session".into());
         let mut error = None;
         // Another machine's answers are not these.
         let mut outcomes = HashMap::from([(5, Outcome::Done)]);
@@ -1965,16 +1860,16 @@ mod tests {
         assert!(d.background.is_empty());
         assert_eq!(
             error.as_deref(),
-            Some("Couldn't rename task Login bug: Studio is offline")
+            Some("Couldn't rename the session: Studio is offline")
         );
     }
 
     #[test]
     fn failures_in_one_frame_are_all_shown_at_the_machine() {
         let mut d = Dialogs::default();
-        // Two sessions of a renamed task on one machine, and a removal there.
-        d.track(1, 5, "Couldn't rename task Login bug".into());
-        d.track(1, 6, "Couldn't rename task Login bug".into());
+        // Two renamed sessions of one machine, and a removal there.
+        d.track(1, 5, "Couldn't rename the session".into());
+        d.track(1, 6, "Couldn't rename the session".into());
         d.track(1, 7, "Couldn't remove project Acme".into());
         // What the machine showed already stays.
         let mut error = Some("Couldn't connect: timed out".to_owned());
@@ -1989,8 +1884,8 @@ mod tests {
             error.as_deref(),
             Some(
                 "Couldn't connect: timed out\n\
-                 Couldn't rename task Login bug: unknown session 1\n\
-                 Couldn't rename task Login bug: unknown session 2\n\
+                 Couldn't rename the session: unknown session 1\n\
+                 Couldn't rename the session: unknown session 2\n\
                  Couldn't remove project Acme: No project named Acme"
             )
         );
@@ -2080,63 +1975,54 @@ mod tests {
         );
     }
 
-    fn tree_with_task() -> Tree {
-        let mut acme = node("Acme", vec![(0, pinfo("Acme", r"C:\A"))]);
-        acme.tasks = vec![TaskNode {
-            name: "Login bug".into(),
-            sessions: vec![session(0, 1), session(1, 2)],
-        }];
-        Tree {
-            projects: vec![acme],
-            ..Tree::default()
+    #[test]
+    fn a_rename_checks_the_name_and_asks_for_that_session_only() {
+        let s = session(1, 2);
+        let mut edit = LabelEdit::rename(s.machine, &s.info);
+        assert_eq!(edit.text, "Login bug");
+        assert_eq!(edit.submit(), Ok(None), "unchanged: nothing to send");
+        let renamed = |name: &str| {
+            Ok(Some(SessionAction::Rename {
+                machine: 1,
+                id: Uuid::from_u128(2),
+                name: name.into(),
+            }))
+        };
+        edit.text = " Sign-in bug ".into();
+        assert_eq!(edit.submit(), renamed("Sign-in bug"));
+        edit.text = "  ".into();
+        assert_eq!(edit.submit(), renamed("."), "back to its title");
+        edit.text = "x".repeat(41);
+        assert_eq!(
+            edit.submit(),
+            Err("A session name has at most 40 characters".into())
+        );
+
+        // Without a name the field starts empty, and stays without one.
+        for unnamed in [None, Some(".".to_owned())] {
+            let mut s = session(1, 2);
+            s.info.task = unnamed;
+            let edit = LabelEdit::rename(s.machine, &s.info);
+            assert_eq!(edit.text, "");
+            assert_eq!(edit.submit(), Ok(None));
         }
     }
 
     #[test]
-    fn label_edits_check_the_name_and_ask_for_the_change() {
-        let mut edit = LabelEdit::rename("acme", "Login bug");
-        assert_eq!(edit.text, "Login bug");
-        assert_eq!(edit.submit(), Ok(None), "unchanged: nothing to send");
-        edit.text = " Sign-in bug ".into();
-        assert_eq!(
-            edit.submit(),
-            Ok(Some(SessionAction::RenameTask {
-                project: "acme".into(),
-                task: "Login bug".into(),
-                to: "Sign-in bug".into(),
-            }))
-        );
-        edit.text = "  ".into();
-        assert_eq!(edit.submit(), Err("Name the task".into()));
-
-        let mut edit = LabelEdit::new_task("acme", 1, Uuid::from_u128(2));
-        assert_eq!(edit.text, "");
-        edit.text = "x".repeat(41);
-        assert_eq!(
-            edit.submit(),
-            Err("A task name has at most 40 characters".into())
-        );
-        edit.text = "Invoices".into();
-        assert_eq!(
-            edit.submit(),
-            Ok(Some(SessionAction::MoveTo {
-                machine: 1,
-                id: Uuid::from_u128(2),
-                task: "Invoices".into(),
-            }))
-        );
-    }
-
-    #[test]
-    fn label_edits_end_when_their_target_leaves_the_tree() {
-        let tree = tree_with_task();
-        assert!(LabelEdit::rename("acme", "Login bug").is_in(&tree));
-        assert!(!LabelEdit::rename("acme", "Other").is_in(&tree));
-        assert!(!LabelEdit::rename("globex", "Login bug").is_in(&tree));
-        assert!(LabelEdit::new_task("acme", 1, Uuid::from_u128(2)).is_in(&tree));
-        assert!(!LabelEdit::new_task("acme", 0, Uuid::from_u128(2)).is_in(&tree));
-        assert!(task_of(&tree, "acme", "Login bug").is_some());
-        assert!(task_of(&tree, "acme", "x").is_none());
+    fn a_rename_ends_when_its_session_leaves_the_tree() {
+        let mut acme = node("Acme", vec![(0, pinfo("Acme", r"C:\A"))]);
+        acme.sessions = vec![session(0, 1), session(1, 2)];
+        let tree = Tree {
+            projects: vec![acme],
+            other: vec![session(0, 3)],
+            ..Tree::default()
+        };
+        let open = |machine, id| LabelEdit::rename(machine, &session(machine, id).info);
+        assert!(open(0, 1).is_in(&tree));
+        assert!(open(1, 2).is_in(&tree));
+        assert!(open(0, 3).is_in(&tree), "the root controller's");
+        assert!(!open(0, 2).is_in(&tree), "another machine's");
+        assert!(!open(0, 4).is_in(&tree));
     }
 
     /// Runs `draw` in headless frames with `events`; the last frame's shapes.

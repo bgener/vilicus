@@ -19,10 +19,7 @@ use windows::{
 };
 
 use super::{History, Session};
-use crate::{
-    header, sidebar,
-    tree::{self, MachineView},
-};
+use crate::{header, sidebar, tree::MachineView};
 
 pub enum Request {
     Switch(Session),
@@ -146,7 +143,7 @@ impl Tabs {
             let project = info
                 .project
                 .as_deref()
-                .map(|name| (name, info.task.as_deref().unwrap_or(tree::UNTITLED)));
+                .map(|name| (name, info.name().unwrap_or_default()));
             let title =
                 header::header_title(ctx, project, &machine.name, &sidebar::display_name(info));
             Some((Some(session), title))

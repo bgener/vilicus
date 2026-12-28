@@ -23,10 +23,10 @@ follow their work and flag decisions that need you.
 | --- | --- | --- |
 | Claude Code and Codex CLI | Windows and macOS (x64 and ARM64), Linux x64 | Includes the desktop app, web gateway, terminal and MCP server |
 
-![The Vilicus window: two projects in the sidebar, a task with two sessions, and a live terminal running cargo test](assets/screenshots/desktop.png)
+![The Vilicus window: two projects in the sidebar with their sessions, and a live terminal running cargo test](assets/screenshots/desktop.png)
 
 <p>
-  <img src="assets/screenshots/phone-sessions.png" width="220" alt="The paired phone's session list: the same projects and tasks, running on Workstation">
+  <img src="assets/screenshots/phone-sessions.png" width="220" alt="The paired phone's session list: the same projects and sessions, running on Workstation">
   <img src="assets/screenshots/phone-terminal.png" width="220" alt="The same cargo test terminal opened on the phone, with a command field and Send">
 </p>
 
@@ -37,7 +37,7 @@ follow their work and flag decisions that need you.
 Both tools run Claude Code and Codex and support remote sessions. The difference is how you organize the work.
 
 - **Orca** gives each coding task its own Git worktree. If two agents are trying different fixes for the same bug, you can open both worktrees in Orca’s IDE, review each diff and choose what to commit. [Orca documentation](https://orca.dev/docs)
-- **Vilicus** groups live terminals by project and task across your machines. On each machine, sessions for a project share its folder by default. You can leave Claude running on your workstation, close the window, and answer its next question from your laptop or a paired phone. [Projects and terminals](docs/projects-and-terminals.md)
+- **Vilicus** groups live terminals by project across your machines. On each machine, sessions for a project share its folder by default. You can leave Claude running on your workstation, close the window, and answer its next question from your laptop or a paired phone. [Projects and terminals](docs/projects-and-terminals.md)
 
 ## Get started
 
@@ -50,7 +50,7 @@ Windows may warn about an unknown publisher, because `vilicus.exe` isn't code-si
 Prefer to build it yourself? Follow the [build instructions](CONTRIBUTING.md#getting-the-code-building).
 
 **Before starting an agent**, review [agent permissions](docs/agents.md) and the [trust model](docs/security-model.md).
-The first root controller starts with **Skip permissions** enabled. New tasks also default to this setting.
+The first root controller starts with **Skip permissions** enabled. New agent sessions also default to this setting.
 It lets agents run commands without approval and disables the Codex sandbox. Use a trusted project and network.
 
 ## Documentation

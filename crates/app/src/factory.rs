@@ -595,7 +595,7 @@ fn editor(
         let worker = |s: &vilicus_client::SessionInfo| {
             format!(
                 "{} · {}",
-                privacy::text(ui.ctx(), s.task.as_deref().unwrap_or(&s.title)),
+                privacy::text(ui.ctx(), s.name().unwrap_or(&s.title)),
                 &s.id.to_string()[..8]
             )
         };

@@ -13,9 +13,9 @@ executable. See the [phone pairing guide](docs/web-ui.md), the [trust model](doc
 and the [user docs](README.md#documentation).
 
 **Projects and tasks implemented** (user docs: [projects and terminals](docs/projects-and-terminals.md)):
-projects live on each helper (`projects.toml`), sessions carry a project and task label, the app
-shows the merged project → task → session tree with "+ Project", "+" (new task), "+ Session",
-colours, "Load direnv", task rename/move, a foldable rail, and a project-colour stripe on the
+projects live on each helper (`projects.toml`), sessions carry a project label and an optional name, the app
+shows the merged project → session tree with "+ Project", "+" (new session), "Rename session…",
+colours, "Load direnv", a foldable rail, and a project-colour stripe on the
 header; the shown session is resized after local grid changes. Helpers without the `projects`
 feature keep working (their sessions show under "Other sessions", with an update note).
 
@@ -26,7 +26,7 @@ lists the network's members. Manual check still to do on real machines (two on t
 office laptop over the VPN with a home window).
 
 **Controllers implemented** (user docs: [agents](docs/agents.md);
-manual check on real machines still to do, see the [manual checklist](docs/development.md#checking-it-by-hand)): a project's "+" (new task) can
+manual check on real machines still to do, see the [manual checklist](docs/development.md#checking-it-by-hand)): a project's "+" (new session) can
 start a Claude Code session with Vilicus's hooks; each reports its state (`○` starting, `·` idle,
 `◐` working, `⚠` waiting or stuck, `–` ended) and the window types queued messages into idle
 sessions. The feed (`feed.json` on each helper) holds "needs you" entries, summaries and
@@ -50,7 +50,7 @@ Codex workers and controllers share the managed-session records, hook pipe, spoo
 | `release` (`vilicus-release`, lib plus the publisher's bin `vilicus-release`) | signed release manifests (`vilicus-release.json`): the format, Ed25519 signing and verification, the publisher keys compiled in from `publisher-keys.txt`, `testing` keys for tests; the bin makes keys, signs a build's files and verifies a manifest (never shipped); UI-free |
 | `mcp` (`vilicus-mcp`) | `vilicus mcp --project <name> \| --root`, the controllers' stdio MCP server, dispatched first in `main.rs`: `rpc` (JSON-RPC), `tools` (`project` and `root`: tools split by role), `reports` (a controller's report loop: what its workers did, typed into it through this computer's background part); logs in as a window of this computer; UI-free |
 | `client` (`vilicus-client`) | UI-free connection manager: one task per machine, auth (token, or the network key over `secure`, or relayed over this computer's background part: `connection`), reconnect with backoff, re-attach, a `Screen` per attached session, the network state and requests; `machines` (`MachineList`: this computer, the members, the extras; shared by the window and `vilicus mcp`) |
-| `app` (`vilicus`) | egui app: `config` (machines.toml: the extra machines; `local_machine` is machine 0, from helper.toml; the machine list is `app::desired_machines`: this computer, the network's members, the extras; an extra whose address a member is known at, or whose last-seen id is a member's, is that member and not listed), `tree` (the merged project → task → session `Tree` and `MachineView` copies, the colour `PALETTE`; pure), `sidebar` (the tree, task forms, machines section, and the folded rail), `project_form` (the "+ Project" form, Remove question, rename/move of tasks), `autofit` (resizes the shown session once local grid changes settle), `header` (title, colour stripe, size and status), `terminal` pane (draws the screen, keys, wheel, select and copy, Ctrl+click links and files), `path_copy` (Ctrl+Shift+click on a file: copies its full path, looked up by the session's machine, and shows it), `theme`, `app` (layout, persistence) |
+| `app` (`vilicus`) | egui app: `config` (machines.toml: the extra machines; `local_machine` is machine 0, from helper.toml; the machine list is `app::desired_machines`: this computer, the network's members, the extras; an extra whose address a member is known at, or whose last-seen id is a member's, is that member and not listed), `tree` (the merged project → session `Tree` and `MachineView` copies, the colour `PALETTE`; pure), `sidebar` (the tree, the new-session form, machines section, and the folded rail), `project_form` (the "+ Project" form, Remove question, the "Rename session…" field), `autofit` (resizes the shown session once local grid changes settle), `header` (title, colour stripe, size and status), `terminal` pane (draws the screen, keys, wheel, select and copy, Ctrl+click links and files), `path_copy` (Ctrl+Shift+click on a file: copies its full path, looked up by the session's machine, and shows it), `theme`, `app` (layout, persistence) |
 
 The app persists through eframe (`%APPDATA%\vilicus\data\app.ron`): window geometry, the
 selected session (`"selected"`: machine name + session id, applied once the machine lists it)
@@ -102,6 +102,14 @@ release build of the app takes ~1 min (ARM64 native).
   the client verbatim; other spawn failures keep the `spawn failed: ` prefix. A spawn is
   answered from its own task (direnv may take its whole timeout), so its `spawned`/`error` can
   come after the answers to later requests.
+- **A session's name is its `task` label:** tasks as a level between project and session are gone
+  from the window and the agent tools, but the wire, the saved files and older builds keep the
+  word (`SessionInfo.task`, `set_task`, `ScheduleTarget::NewSession.task`, a feed entry's `task`,
+  the caps' keys). `.` (`UNNAMED_SESSION`) stands for "no name": every older helper accepts it.
+  Read a label only through `session_name` / `SessionInfo::name`. The MCP tools take and give
+  `name`, and still take and give `task`. Names repeat, so find a session by its id, and a
+  controller by its role (`tree::is_controller`, `ControllerInfo.session`), never by its label:
+  both can be renamed. A restarted controller takes the name of the one before it.
 - **Missing project folders:** a `set_project` whose folder is a full path that doesn't exist
   is answered `folder_missing` (nothing stored) only for a client that announced
   `project_folders` and gave a request id; every other client keeps getting `Folder not found:
@@ -476,7 +484,7 @@ release build of the app takes ~1 min (ARM64 native).
     the user's own text through `MessageFrom::quote_tags`, which puts `> ` before a later line
     that reads as a sender's tag. `vilicus mcp`'s reports are one line each (`one_line`): names
     also come from older helpers.
-  - **Reserved task names:** `Controller` and `Root controller` (`projects::check_task_name`);
+  - **Reserved session names:** `Controller` and `Root controller` (`projects::check_task_name`);
     only the controllers' own spawns may use them.
   - **Cron schedules:** `PromptSchedule.cron` (parser in `vilicus_protocol::cron`, matched against
     the hub's `Clock` local time in `controllers::scheduler::next_at`) is honoured only by helpers
