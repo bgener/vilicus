@@ -85,8 +85,9 @@ A project controller's `start_session` tool defaults to skipping permission prom
 
 - **Project controller** (the `Controller` row at the top of a project): watches that project's
   workers, is told when one finishes, can start and rename sessions in the project, and tells you
-  through the feed. Set it up in the project's form (**Controller** section): **On**, the
-  **Machine** it runs on, **Instructions** for it, the **Summary time** and **Summary now**.
+  through the feed. Set it up on the **Controller** tab of the project's form: **Run the
+  controller**, the **Machine** it runs on, **Instructions** for it, the **Summary time** and
+  **Summary now**. **Edit…** in the controller row's menu opens that tab.
 - **Root controller** (`Root controller` under **Feed**): sees every project and works through
   the project controllers. **Set up…** chooses its machine.
 - **Daily summary:** at the project's summary time (weekdays) the controller is asked for a
@@ -126,9 +127,9 @@ Tell the project controller to set up, adjust or dismiss a suggestion. The hosti
 
 ### Schedule a prompt
 
-Right-click a controller row and choose **Scheduler…**, or open its settings and select
-**Scheduler**. Click **Add schedule**, set the interval in minutes, choose the destination,
-enter a prompt, and **Save**. Turn on the controller for schedules to run. The background
+Right-click a controller row and choose **Scheduler…**, or open its settings and select the
+**Schedules** tab. It lists every schedule with when it runs and where it goes. Click **+ Add
+schedule**, enter a prompt, set the interval in minutes, choose the destination, and **Save**. Turn on the controller for schedules to run. The background
 helper keeps time while the desktop window is closed.
 
 A project schedule defaults to **New session (project settings)**. The helper sends the saved
@@ -147,8 +148,8 @@ Review revisions you haven’t seen and report your findings.” A separate sche
 
 The first run is due one interval after saving a new or edited schedule. A busy destination
 waits until idle. Missed intervals coalesce into one run when the helper resumes. The scheduler
-shows the next due time and the last dispatch result. Clear **Enabled** to pause one schedule,
-or use **Remove schedule**, then **Save**. To run at set times instead, choose **Cron** and enter
+shows the next due time and the last dispatch result. Turn off a schedule's switch in
+the list to pause it, or open it and use **Remove schedule**, then **Save**. To run at set times instead, choose **Cron** and enter
 an expression in the controller machine's local time, such as `0 9 * * 1-5` for 09:00 on
 weekdays; see the [controller scheduler](controller-scheduler.md) for the syntax.
 
@@ -156,7 +157,7 @@ Controller settings live on the machine each controller runs on (`%APPDATA%\vili
 the feed is `%LOCALAPPDATA%\vilicus\feed.json` and Claude's records, spool and start files are in
 `%LOCALAPPDATA%\vilicus\claude\`. Codex records live in its `codex-sessions` subdirectory.
 Vilicus automatically connects its stdio MCP server when it starts Claude or Codex project
-workers and controllers. Enter shared background in **Edit project → Project description**.
+workers and controllers. Enter shared background in **Edit project → General → Description**.
 Keep recurring assignments in the controller's instructions field.
 
 | Session | What it can do through Vilicus MCP |

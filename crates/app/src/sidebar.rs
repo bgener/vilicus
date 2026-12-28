@@ -993,8 +993,8 @@ fn controller_notes(ui: &mut Ui, info: &vilicus_client::ControllerInfo, indent: 
     }
 }
 
-/// A controller row's menu: Edit… (the project form, or the root's dialog), Rename session…
-/// while it has a `session`, and Turn off.
+/// A controller row's menu: Edit… (the project form's Controller tab, or the root's dialog),
+/// Rename session… while it has a `session`, and Turn off.
 fn controller_menu(
     ui: &mut Ui,
     machines: &[MachineView],
@@ -1040,7 +1040,7 @@ fn controller_menu(
     }
     if ui.button("Edit…").clicked() {
         *action = Some(match project_key {
-            Some(key) => SidebarAction::Project(ProjectAction::Open(Some(key.to_owned()))),
+            Some(key) => SidebarAction::Controller(ControllerAction::Edit(key.to_owned())),
             None => SidebarAction::Controller(ControllerAction::OpenRoot),
         });
     }

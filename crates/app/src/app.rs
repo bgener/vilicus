@@ -25,7 +25,7 @@ use crate::{
     attention::{self, Attention},
     autofit::{AutoFit, FitInput, FitStep},
     config,
-    controller_form::{self, ControllerAction, ControllerRequest, RootDialog, RootReply},
+    controller_form::{self, ControllerAction, ControllerRequest, RootDialog, RootReply, Tab},
     feed_view::{self, FeedAction, FeedView},
     header::{self, HeaderAction},
     idle_restart::{IdleRestart, Next, Reopen},
@@ -1124,6 +1124,7 @@ impl SidebarAction {
             Self::Deny(..) => "sidebar.deny",
             Self::Rename(..) => "sidebar.rename",
             Self::ResetNetwork => "sidebar.reset_network",
+            Self::Controller(ControllerAction::Edit(..)) => "controller.edit",
             Self::Controller(ControllerAction::Factory { .. }) => "controller.automations",
             Self::Controller(ControllerAction::OpenScheduler(..)) => "controller.open_scheduler",
             Self::Controller(ControllerAction::SuggestAutomations { .. }) => {
@@ -1606,14 +1607,18 @@ impl App {
             }
             Some(SidebarAction::Project(ProjectAction::Open(key))) => {
                 self.projects
-                    .open_with_controller(key.as_deref(), &tree, &machines, false);
+                    .open_with_controller(key.as_deref(), &tree, &machines, Tab::General);
+            }
+            Some(SidebarAction::Controller(ControllerAction::Edit(key))) => {
+                self.projects
+                    .open_with_controller(Some(&key), &tree, &machines, Tab::Controller);
             }
             Some(SidebarAction::Controller(ControllerAction::Factory { machine, project })) => {
                 self.projects.factory = Some(crate::factory::Dialog::new(machine, project));
             }
             Some(SidebarAction::Controller(ControllerAction::OpenScheduler(Some(key)))) => {
                 self.projects
-                    .open_with_controller(Some(&key), &tree, &machines, true);
+                    .open_with_controller(Some(&key), &tree, &machines, Tab::Schedules);
             }
             Some(SidebarAction::Controller(ControllerAction::SuggestAutomations {
                 machine,
@@ -1639,7 +1644,10 @@ impl App {
                     .projects
                     .root
                     .get_or_insert_with(|| RootDialog::open(&machines));
-                root.scheduler_open = matches!(action, ControllerAction::OpenScheduler(_));
+                root.tab = match action {
+                    ControllerAction::OpenScheduler(_) => Tab::Schedules,
+                    _ => Tab::Controller,
+                };
             }
             Some(SidebarAction::Controller(ControllerAction::TurnOff(request))) => {
                 if let Some(client) = &self.client {

@@ -1,17 +1,16 @@
 //! Preferences for this computer. The helper owns background work and installation.
 use std::{path::PathBuf, sync::mpsc};
 
-use eframe::egui::{self, Align, Button, Color32, Frame, Layout, RichText, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, Button, Layout, RichText, Ui, vec2};
 use vilicus_build::{Build, BuildId};
 use vilicus_helper::{autostart, config, update};
 
 use crate::{
+    dialog::{self, LILAC, button, card, hint, toggle},
     theme::{self, color},
     web_ui::{self, Status},
 };
 
-const LILAC: Color32 = Color32::from_rgb(180, 168, 255);
-const BORDER: Color32 = Color32::from_rgb(51, 52, 63);
 const RELEASES: &str = "https://github.com/drussilla/vilicus/releases/latest";
 
 #[derive(Default)]
@@ -34,81 +33,9 @@ fn icon(glyph: &str) -> RichText {
     RichText::new(glyph).monospace().size(22.0).color(LILAC)
 }
 
-pub(super) fn hint(ui: &mut Ui, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .size(13.0)
-            .color(Color32::from_rgb(169, 171, 185)),
-    );
-}
-
-pub(super) fn button(text: &str, primary: bool) -> Button<'_> {
-    let fill = if primary {
-        [99, 83, 211]
-    } else {
-        theme::ITEM_SELECTED
-    };
-    Button::new(RichText::new(text).size(13.5).color(Color32::WHITE))
-        .min_size(vec2(0.0, 30.0))
-        .corner_radius(7)
-        .fill(color(fill))
-}
-
-fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(color(theme::SIDEBAR_BG))
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(12)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 7.0;
-            contents(ui);
-        });
-}
-
 fn heading(ui: &mut Ui, glyph: &str, title: &str) {
     ui.label(icon(glyph));
     ui.label(RichText::new(title).size(17.0).strong());
-}
-
-/// A focusable button with checkbox semantics. The switch is drawn inside its hit area.
-fn toggle(ui: &mut Ui, title: &str, detail: &str, on: bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 54.0).max(64.0));
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).size(14.5));
-            hint(ui, detail);
-        });
-        let r = ui
-            .add(Button::new("").frame(false).min_size(vec2(44.0, 32.0)))
-            .accessible_name(title);
-        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, title));
-        let rect = egui::Rect::from_center_size(r.rect.center(), vec2(38.0, 22.0));
-        let fill = if on {
-            color(theme::ACCENT)
-        } else {
-            color([74, 77, 91])
-        };
-        let t = ui.ctx().animate_bool(r.id, on);
-        ui.painter().rect_filled(rect, 11, fill);
-        ui.painter().circle_filled(
-            rect.center() + vec2(16.0 * t - 8.0, 0.0),
-            8.0,
-            Color32::WHITE,
-        );
-        if r.hovered() || r.has_focus() {
-            ui.painter().rect_stroke(
-                rect.expand(2.0),
-                13,
-                Stroke::new(1.0, LILAC),
-                egui::StrokeKind::Outside,
-            );
-        }
-        r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-    })
-    .inner
 }
 
 impl Settings {
@@ -158,50 +85,38 @@ impl Settings {
         let mut close = false;
         let mut restart_clicked = false;
         let size = ctx.content_rect().size();
-        let response = egui::Modal::new(egui::Id::unique("desktop-settings"))
-            .backdrop_color(Color32::from_black_alpha(155))
-            .frame(
-                Frame::window(&ctx.global_style())
-                    .fill(color(theme::WINDOW_BG))
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(16)
-                    .inner_margin(20),
-            )
-            .show(ctx, |ui| {
-                ui.set_width((size.x - 64.0).clamp(200.0, 504.0));
-                ui.set_max_height((size.y - 64.0).max(130.0));
-                ui.visuals_mut().hyperlink_color = LILAC;
-                ui.spacing_mut().button_padding = vec2(11.0, 5.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Settings").size(23.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = ui
-                            .add(
-                                Button::new(RichText::new("×").size(19.0))
-                                    .frame_when_inactive(false),
-                            )
-                            .accessible_name("Close settings")
-                            .clicked();
-                    });
+        let response = dialog::modal(ctx, "desktop-settings").show(ctx, |ui| {
+            ui.set_width((size.x - 64.0).clamp(200.0, 504.0));
+            ui.set_max_height((size.y - 64.0).max(130.0));
+            ui.visuals_mut().hyperlink_color = LILAC;
+            ui.spacing_mut().button_padding = vec2(11.0, 5.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").size(23.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui
+                        .add(Button::new(RichText::new("×").size(19.0)).frame_when_inactive(false))
+                        .accessible_name("Close settings")
+                        .clicked();
                 });
-                ui.add_space(12.0);
-                egui::ScrollArea::vertical()
-                    .max_height((size.y - 116.0).max(80.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        card(ui, |ui| self.general(ui, hidden));
-                        ui.add_space(8.0);
-                        card(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                heading(ui, "\u{f0ac}", "Web UI");
-                                self.web.badge(ui, web);
-                            });
-                            self.web.show(ui, web);
-                        });
-                        ui.add_space(8.0);
-                        card(ui, |ui| restart_clicked = self.updates(ui, build, restart));
-                    });
             });
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical()
+                .max_height((size.y - 116.0).max(80.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    card(ui, |ui| self.general(ui, hidden));
+                    ui.add_space(8.0);
+                    card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            heading(ui, "\u{f0ac}", "Web UI");
+                            self.web.badge(ui, web);
+                        });
+                        self.web.show(ui, web);
+                    });
+                    ui.add_space(8.0);
+                    card(ui, |ui| restart_clicked = self.updates(ui, build, restart));
+                });
+        });
         if close || response.should_close() {
             self.open = false;
         }

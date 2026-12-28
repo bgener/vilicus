@@ -1,5 +1,6 @@
 use super::{FormReply, MachineView, disabled_reason};
-use eframe::egui::{self, Button, Id, Modal};
+use crate::dialog;
+use eframe::egui;
 use std::collections::HashMap;
 use vilicus_client::{Outcome, RequestId};
 use vilicus_protocol::FolderListing;
@@ -66,9 +67,10 @@ impl FolderBrowser {
         }
         let online = disabled_reason(machine).is_none() && machine.folder_browser;
         let mut action = None;
-        let modal = Modal::new(Id::unique("project folder browser")).show(ctx, |ui| {
-            ui.set_width(super::FORM_WIDTH);
-            ui.heading(format!("Choose a folder on {}", machine.name));
+        let modal = dialog::modal(ctx, "project folder browser").show(ctx, |ui| {
+            dialog::begin(ui);
+            let title = format!("Choose a folder on {}", machine.name);
+            let close = dialog::title(ui, &title, None);
             ui.add_enabled_ui(online && self.pending.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Locations").clicked() {
@@ -89,7 +91,8 @@ impl FolderBrowser {
                     }
                     egui::ScrollArea::vertical()
                         .id_salt(&listing.path)
-                        .max_height(super::FOLDERS_HEIGHT)
+                        // Room for the rest of the dialog, also in a low window.
+                        .max_height((ctx.content_rect().height() - 300.0).clamp(64.0, 340.0))
                         .show_rows(
                             ui,
                             ui.spacing().interact_size.y,
@@ -117,20 +120,20 @@ impl FolderBrowser {
                 ui.label("Loading folders…");
             }
             if let Some(error) = &self.error {
-                super::error_label(ui, error);
+                dialog::error(ui, error);
             }
             ui.horizontal(|ui| {
                 let path = self.listing.as_ref().and_then(|l| l.path.as_ref());
                 if ui
                     .add_enabled(
                         online && self.pending.is_none() && path.is_some(),
-                        Button::new("Use this folder"),
+                        dialog::button("Use this folder", true),
                     )
                     .clicked()
                 {
                     action = Some(FormReply::FinishBrowse(path.cloned()));
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.add(dialog::button("Cancel", false)).clicked() || close {
                     action = Some(FormReply::FinishBrowse(None));
                 }
             });
