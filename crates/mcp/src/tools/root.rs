@@ -85,6 +85,11 @@ pub(super) fn tools() -> Vec<Value> {
             &["project"],
         ),
         super::rename_session_tool("Your own session, or any session of any project."),
+        super::rename_project_tool(
+            "a project",
+            json!({"project": string("The project, by its current name")}),
+            &["project", "name"],
+        ),
         tool(
             "read_feed",
             "The feed entries of a project from every machine (without a project, every entry: \
@@ -140,6 +145,7 @@ pub(super) async fn call(server: &Server, name: &str, args: &Value) -> Result<To
         "list_sessions" => project::list_sessions(server, optional_project(args)?.as_deref()).await,
         "read_session" => project::read_session(server, &project_arg(args)?, args).await,
         "rename_session" => project::rename_session(server, None, args).await,
+        "rename_project" => super::rename_project(server, &project_arg(args)?, args).await,
         "read_feed" => project::read_feed(server, optional_project(args)?.as_deref(), args).await,
         "post" => project::post(server, None, args, None).await,
         _ => Err(format!("Unknown tool: {name}")),

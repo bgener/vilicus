@@ -170,6 +170,34 @@ impl Allowances {
         Ok(())
     }
 
+    /// Project `from` (a key) is `to` now: what was granted to it still counts, together with
+    /// what a project of the new name was granted. Saved (a failure is logged).
+    pub fn rename(&self, from: &str, to: &str) {
+        let mut state = lock(&self.state);
+        if state.stopped || from == to {
+            return;
+        }
+        let mut changed = false;
+        let mut follow = |project: &mut String| {
+            if project == from {
+                to.clone_into(project);
+                changed = true;
+            }
+        };
+        let counts = &mut state.counts;
+        counts
+            .starts
+            .iter_mut()
+            .for_each(|s| follow(&mut s.project));
+        for tell in &mut counts.tells {
+            tell.from.iter_mut().for_each(&mut follow);
+            tell.to.iter_mut().for_each(&mut follow);
+        }
+        if changed {
+            state.save();
+        }
+    }
+
     /// From now on nothing is granted or saved: the next background part counts.
     pub fn stop(&self) {
         lock(&self.state).stopped = true;
@@ -262,4 +290,33 @@ fn name_here(hub: &Hub, name: &str) -> String {
     (projects.map(|p| p.name))
         .find(|p| key(p) == key(name))
         .unwrap_or_else(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_renamed_project_gets_no_starts_or_tells_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("allowances.json");
+        let (counts, _) = Allowances::load(Some(file.clone()));
+        let start = |a: &Allowances, project| a.start(project, "fix", "X", "2026-12-28");
+        let tell = |a: &Allowances, from, to| a.tell(from, to, "X", 1000);
+        for _ in 0..STARTS_PER_TASK {
+            start(&counts, "acme").unwrap();
+        }
+        for _ in 0..TELLS_PER_HOUR {
+            tell(&counts, Some("acme"), None).unwrap();
+            tell(&counts, None, Some("acme")).unwrap();
+        }
+        counts.rename("acme", "globex");
+        // Also for the next background part.
+        for counts in [&counts, &Allowances::load(Some(file)).0] {
+            start(counts, "globex").unwrap_err();
+            tell(counts, Some("globex"), None).unwrap_err();
+            tell(counts, None, Some("globex")).unwrap_err();
+        }
+        start(&counts, "acme").unwrap();
+    }
 }

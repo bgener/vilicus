@@ -92,24 +92,25 @@ pub(super) fn tools(role: &Role) -> Vec<Value> {
     ]
 }
 
-/// `worker_project`: a worker's own project (from its running session).
+/// `own_project`: a worker's or a project controller's own project (from its running session).
 pub(super) async fn call(
     server: &Server,
-    worker_project: Option<&str>,
+    own_project: Option<&str>,
     name: &str,
     args: &Value,
 ) -> Result<ToolResult, String> {
     let project = match &server.role {
         Role::Root => text_arg(args, "project")?,
-        Role::Project(own) => {
+        Role::Project(_) => {
+            let own = own_project.ok_or("A running project controller is required")?;
             if text_arg(args, "project")?.is_some_and(|p| key(&p) != key(own)) {
                 return Err("You can only manage your project's schedules".into());
             }
-            Some(own.clone())
+            Some(own.to_owned())
         }
         // A worker manages the root controller's schedules, or its own project controller's.
         Role::Worker => {
-            let own = worker_project.ok_or("A running project worker is required")?;
+            let own = own_project.ok_or("A running project worker is required")?;
             match text_arg(args, "project")? {
                 Some(p) if key(&p) != key(own) => {
                     return Err(

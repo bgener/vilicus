@@ -355,7 +355,13 @@ impl Watch {
             .map(|(id, was)| (*id, was.clone()))
             .collect();
         let reports = reports(project, own, &before, &listed, &problems);
-        for id in before.keys() {
+        // A session listed under another project stays as it was seen: when a project is renamed,
+        // the labels change one after the other, and what it did in between is news after that.
+        let elsewhere: HashSet<Uuid> = (listed.iter())
+            .filter(|(_, s)| !reported(s, project, own))
+            .map(|(_, s)| s.id)
+            .collect();
+        for id in before.keys().filter(|id| !elsewhere.contains(id)) {
             self.seen.remove(id);
             self.on.remove(id);
         }

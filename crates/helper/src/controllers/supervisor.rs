@@ -42,7 +42,12 @@
 //! The start files of sessions that aren't listed are deleted at the first check and after
 //! each check that closed or started one. Nothing happens until the sessions of an earlier
 //! background part had their chance to come back (`Hub::hosts_settled`), nor once the hub is
-//! shut down. No lock is held while it starts, closes, writes or posts.
+//! shut down. While it starts, closes, writes or posts, only `Hub::supervising` is held, which
+//! keeps a project from being renamed in the middle of a check.
+//!
+//! - **A renamed project** (`Hub::set_project`) keeps its controller's session: the rename moves
+//!   its setting, claim, labels and role file ([`rename_prompts`]) before the next check, and
+//!   the counts of its restarts follow here.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -218,6 +223,8 @@ impl Supervisor {
         let Some(claude) = hub.claude() else {
             return;
         };
+        // No project is renamed meanwhile: its controller would look gone, and start twice.
+        let _supervising = hub.supervising();
         let store = hub.controller_store();
         // Stopping (see `Hub::shutdown`): a controller's record that is no longer seen is no
         // reason to start it.
@@ -229,6 +236,15 @@ impl Supervisor {
         if first {
             sweep(&dir, &listed_ids(hub));
             self.swept = true;
+        }
+        // The counts of its restarts go on under the new name.
+        for renamed in store.take_renames() {
+            if let Some(mut run) = self.runs.remove(&Some(renamed.from)) {
+                if run.rev == renamed.before {
+                    run.rev = renamed.rev;
+                }
+                self.runs.insert(Some(renamed.to), run);
+            }
         }
         let settled_at = *self.settled_at.get_or_insert_with(Instant::now);
         let controllers = store.list();
@@ -703,6 +719,36 @@ fn write_prompt(
     Ok(md)
 }
 
+/// The project with key `k`, called `from`, is called `to` now: the role files of its controller's
+/// sessions say so, as [`Supervisor::keep`] expects (it starts one with another text anew). A
+/// file with other instructions than `instructions` stays: that session is due for a new start.
+pub(crate) fn rename_prompts(
+    claude: &Claude,
+    k: &str,
+    (from, to): (&str, &str),
+    instructions: &str,
+) -> Result<(), String> {
+    let dir = files_dir(&claude.cfg);
+    let was = prompt_text(Some(from), instructions);
+    for r in claude.controllers().iter().filter(|r| controls(r, Some(k))) {
+        let file = dir.join(format!("{}.md", r.id));
+        if fs::read_to_string(&file).is_ok_and(|text| text == was) {
+            write_prompt(&dir, r.id, Some(to), instructions)
+                .map_err(|e| format!("Can't write {}: {e}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// What a running controller is told once its project is called `to` instead of `from`.
+pub(crate) fn renamed_note(from: &str, to: &str) -> String {
+    format!(
+        "Your project {from} is called {to} now. You are still its controller: your conversation, \
+         instructions, sessions, schedules and limits go on as before. Use the new name from now \
+         on. No reply is needed."
+    )
+}
+
 /// A managed Codex controller gets this role text as context in its SessionStart hook.
 /// Worker sessions have no role file. The cap covers 20,000 four-byte characters and Vilicus's instructions.
 pub(crate) fn codex_context(spool: &Path, id: Uuid) -> Option<String> {
@@ -883,7 +929,8 @@ through worker sessions and keep the user informed through the feed.
 1. Your tools are the `vilicus` MCP server's: `get_project` (shared project context), `list_sessions` ({p}'s sessions on every \
 machine), `read_session` (a session's prompts and replies), `start_session` (a worker with a \
 name; provider is claude by default or codex; the prompt is typed once ready), `send` (a message \
-for one of {p}'s sessions), `rename_session` (one of {p}'s sessions, or your own), `end_session`, `post` (a feed entry: `done`, `started`, \
+for one of {p}'s sessions), `rename_session` (one of {p}'s sessions, or your own), \
+`rename_project` (this project), `end_session`, `post` (a feed entry: `done`, `started`, \
 `needs_you` or `problem`), `read_feed` ({p}'s entries and the user's replies), \
 `post_summary` (the standup summary) and `tell_root` (a message for the root controller). \
 Whenever you start, first list your sessions (`list_sessions`) and read the feed (`read_feed`) \
@@ -938,7 +985,7 @@ through the project controllers. Your tools are the `vilicus` MCP server's: `lis
 `create_project`, `controllers` (each controller: its machine, on or off, its state), \
 `tell_controller` (a message for a project's controller), `list_sessions`, `read_session` and \
 `read_feed` (each with a `project` argument, across all projects), `rename_session` (any \
-project's session, or your own), and `post` (a feed entry: `done`, `started`, `needs_you` or \
+project's session, or your own), `rename_project`, and `post` (a feed entry: `done`, `started`, `needs_you` or \
 `problem`). Use `list_schedules`, `create_schedule`, \
 `update_schedule`, `delete_schedule` and `run_schedule` on your own controller or specify a \
 project to manage its controller's schedules. Whenever you start, first list the sessions \
@@ -1139,6 +1186,7 @@ mod tests {
         let created = crate::hook::process_created(pid).unwrap();
         let now = 1_000_000;
         let record = |state, process, ended_ago: u64| ControllerRecord {
+            follows_rename: true,
             codex_skip_permissions: false,
             provider: AgentProvider::Claude,
             id: Uuid::from_u128(1),

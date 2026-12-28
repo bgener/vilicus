@@ -48,13 +48,14 @@ const SLEEP: &str = "Start-Sleep 600";
 const PAUSED: &str = "Controllers are paused; wait until the user resumes them";
 /// The helper's own sentence for a message of the wrong size.
 const SIZE: &str = "A message must be 1 byte to 16 KiB";
-const PROJECT_TOOLS: [&str; 20] = [
+const PROJECT_TOOLS: [&str; 21] = [
     "list_sessions",
     "read_session",
     "start_session",
     "send",
     "set_task_repeat",
     "rename_session",
+    "rename_project",
     "end_session",
     "post",
     "read_feed",
@@ -70,7 +71,7 @@ const PROJECT_TOOLS: [&str; 20] = [
     "delete_schedule",
     "run_schedule",
 ];
-const ROOT_TOOLS: [&str; 16] = [
+const ROOT_TOOLS: [&str; 17] = [
     "list_projects",
     "create_project",
     "controllers",
@@ -78,6 +79,7 @@ const ROOT_TOOLS: [&str; 16] = [
     "list_sessions",
     "read_session",
     "rename_session",
+    "rename_project",
     "read_feed",
     "post",
     "read_diagnostics",
@@ -677,6 +679,7 @@ async fn initialize_then_list_tools() {
     assert_eq!(required("read_session"), none);
     assert_eq!(required("start_session"), ["prompt"]);
     assert_eq!(required("rename_session"), ["name"]);
+    assert_eq!(required("rename_project"), ["name"]);
     assert_eq!(required("send"), ["id", "text"]);
     assert_eq!(required("set_task_repeat"), ["id", "minutes"]);
     assert_eq!(required("end_session"), ["id"]);
@@ -1585,6 +1588,7 @@ async fn changing_tools_refuse_while_paused_and_reading_tools_still_work() {
         ("start_session", json!({"task": "Fix", "prompt": "Go"})),
         ("send", json!({"id": fix, "text": "Go"})),
         ("rename_session", json!({"id": fix, "name": "Other"})),
+        ("rename_project", json!({"name": "Globex"})),
         ("end_session", json!({"id": fix})),
         ("post", json!({"kind": "done", "text": "Done"})),
         ("post_summary", json!({"text": "Done"})),
@@ -1610,6 +1614,181 @@ async fn changing_tools_refuse_while_paused_and_reading_tools_still_work() {
     })
     .await;
     assert_eq!(claude_of(&node.hub, fix).queued.len(), 1);
+}
+
+/// Acme's controller settings, on.
+fn acme_on() -> ControllerSettings {
+    ControllerSettings {
+        project: Some("Acme".into()),
+        on: true,
+        folder: None,
+        instructions: "Carry on.".into(),
+        codex_skip_permissions: false,
+        provider: Default::default(),
+        schedules: None,
+        summary_time: "09:00".into(),
+    }
+}
+
+/// The session the supervisor started for the controller of `project`.
+async fn supervised(hub: &Hub, project: &str) -> Uuid {
+    let session = || {
+        let all = hub.controllers().into_iter();
+        all.filter(|c| c.settings.project.as_deref() == Some(project))
+            .find_map(|c| c.session)
+    };
+    eventually("a controller session", || session().is_some()).await;
+    session().unwrap()
+}
+
+fn project_names(hub: &Hub) -> Vec<String> {
+    hub.projects().into_iter().map(|p| p.name).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_renames_its_project_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path(), Some(SLEEP)).await;
+    node.hub.set_controller(acme_on()).unwrap();
+    let own = supervised(&node.hub, "Acme").await;
+    let fix = idle_worker(&node.hub, "Login bug");
+    let beta = worker(&node.hub, "Beta", "Other");
+    let mut mcp = Mcp::acme(&node, Some(own)).await;
+    mcp.baseline(&[fix]).await;
+
+    // Only its own project, and no name in use.
+    let other = json!({"project": "Beta", "name": "Globex"});
+    assert_eq!(
+        mcp.err("rename_project", other).await,
+        "You can only rename your own project"
+    );
+    assert_eq!(
+        mcp.err("rename_project", json!({"name": "beta"})).await,
+        "A project named beta already exists on ROG"
+    );
+    assert_eq!(
+        mcp.err("rename_project", json!({"name": "Acme"})).await,
+        "The project is called Acme already"
+    );
+    assert_eq!(
+        mcp.err("rename_project", json!({"name": " "})).await,
+        "name is required"
+    );
+    assert_eq!(project_names(&node.hub), ["Acme", "Beta"]);
+
+    let answer = mcp.json("rename_project", json!({"name": "Globex"})).await;
+    assert_eq!(
+        answer,
+        json!({"name": "Globex", "renamed_on": ["ROG"], "failed_on": [], "offline": []})
+    );
+    assert_eq!(project_names(&node.hub), ["Beta", "Globex"]);
+    // The same tool server goes on under the new name, with the same sessions.
+    let list = mcp
+        .until_json("list_sessions", json!({}), |list| {
+            row(list, fix).is_some() && row(list, own).is_some()
+        })
+        .await;
+    assert!(row(&list, beta).is_none(), "{list}");
+    mcp.json("list_schedules", json!({})).await;
+    let started = mcp
+        .json("start_session", json!({"name": "Next", "prompt": "Go"}))
+        .await;
+    let next = session(&node.hub, as_id(&started["id"])).unwrap();
+    assert_eq!(next.project.as_deref(), Some("Globex"));
+    // And hears of its workers.
+    finish(&node.hub, fix, "Fix the login", "All green");
+    let line = format!(
+        "Globex · \"Login bug\" (ROG, {}) finished: All green",
+        short(fix)
+    );
+    eventually("the report", || {
+        (queued_texts(dir.path(), "rog", own).iter()).any(|(_, text)| *text == line)
+    })
+    .await;
+    assert_eq!(supervised(&node.hub, "Globex").await, own);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_is_renamed_on_every_machine_or_on_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let addrs: Vec<String> = (listeners.iter())
+        .map(|l| l.local_addr().unwrap().to_string())
+        .collect();
+    let files = network(dir.path(), &["alpha", "beta"], &addrs);
+    let [la, lb] = listeners;
+    let file = |n: usize| Some(files[n].0.clone());
+    let alpha = start_node(dir.path(), "alpha", la, file(0), Some(SLEEP)).await;
+    let beta = start_node(dir.path(), "beta", lb, file(1), Some(SLEEP)).await;
+    let beta_id = files[1].1;
+    let linked = links::test_connect(alpha.hub.clone(), beta_id, addrs[1].clone());
+    assert!(linked.await.unwrap(), "can't link");
+    eventually("linked", || alpha.hub.online_members().contains(&beta_id)).await;
+    // The controller runs on beta; the root's tools are on alpha.
+    beta.hub.set_controller(acme_on()).unwrap();
+    let own = supervised(&beta.hub, "Acme").await;
+    let here = worker(&alpha.hub, "Acme", "Here");
+    // beta can't take it (the project's folder is gone): alpha keeps the old name too.
+    let there = (beta.hub.projects().into_iter())
+        .find(|p| p.name == "Acme")
+        .unwrap();
+    let gone = dir.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let moved = ProjectInfo {
+        folder: gone.to_string_lossy().into_owned(),
+        ..there.clone()
+    };
+    beta.hub.set_project(moved, Some("Acme".into())).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let mut root = Mcp::root(&alpha).await;
+    root.until_json("controllers", json!({}), |all| {
+        (all.as_array().unwrap().iter())
+            .any(|c| c["machine"] == "beta" && c["settings"]["on"] == true)
+    })
+    .await;
+    let globex = json!({"project": "Acme", "name": "Globex"});
+    let refused = root.err("rename_project", globex.clone()).await;
+    assert!(
+        refused.starts_with("Nothing was renamed. beta: Folder not found"),
+        "{refused}"
+    );
+    assert_eq!(project_names(&alpha.hub), ["Acme", "Beta"]);
+    assert_eq!(project_names(&beta.hub), ["Acme", "Beta"]);
+    beta.hub.set_project(there, Some("Acme".into())).unwrap();
+
+    let answer = root
+        .until_json("rename_project", globex, |answer| {
+            answer["name"] == "Globex"
+        })
+        .await;
+    // The controller's machine first.
+    assert_eq!(answer["renamed_on"], json!(["beta", "alpha"]), "{answer}");
+    assert_eq!(project_names(&alpha.hub), ["Beta", "Globex"]);
+    assert_eq!(project_names(&beta.hub), ["Beta", "Globex"]);
+    assert_eq!(supervised(&beta.hub, "Globex").await, own);
+    let label = session(&alpha.hub, here).unwrap().project;
+    assert_eq!(label.as_deref(), Some("Globex"));
+    // alpha learns that the controller claimed the new name, and gave the old one up.
+    eventually("the claims on alpha", || {
+        let claims = alpha.hub.controller_claims();
+        let on = |k: &str| {
+            let claim = claims.iter().find(|c| c.project.as_deref() == Some(k));
+            claim.map(|c| (c.machine, c.on))
+        };
+        on("globex") == Some((beta_id, true)) && on("acme") == Some((beta_id, false))
+    })
+    .await;
+    // Nor can another project take that name.
+    let refused = root
+        .err(
+            "rename_project",
+            json!({"project": "Beta", "name": "Globex"}),
+        )
+        .await;
+    assert_eq!(refused, "A project named Globex already exists on alpha");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

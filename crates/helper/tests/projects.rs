@@ -320,6 +320,55 @@ async fn a_project_session_runs_with_its_environment() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_still_starting_follows_its_projects_new_name() {
+    let tools = tempfile::tempdir().unwrap();
+    // It says that it runs, then waits until the test lets it go on.
+    let fake = fake_direnv(
+        tools.path(),
+        "type nul > \"%~dp0running\"\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\n\
+         ping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho {\"FROM\":\"direnv\"}\r\n",
+    );
+    let work = tempfile::tempdir().unwrap();
+    let (addr, hub) = start_with(config(Some(fake))).await;
+    let (mut a, _) = connect_with_features(addr, TOKEN, &[FEATURE_PROJECTS]).await;
+    send(&mut a, set_project("Acme", &folder(&work), true, Some(1))).await;
+    expect_ok(&mut a, 1).await;
+    send(
+        &mut a,
+        spawn_in("Acme", Some("Fix bug"), "Write-Output x", 7),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !tools.path().join("running").exists() {
+        assert!(tokio::time::Instant::now() < deadline, "direnv never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Renamed twice meanwhile; neither waits for the start.
+    let mut acme = hub.projects().remove(0);
+    for (from, to) in [("Acme", "Globex"), ("Globex", "Initech")] {
+        acme.name = to.into();
+        hub.set_project(acme.clone(), Some(from.into())).unwrap();
+    }
+    assert!(hub.list().is_empty(), "it started before direnv answered");
+    std::fs::write(tools.path().join("go"), "").unwrap();
+    let reply = recv_until(
+        &mut a,
+        |m| matches!(m, ServerMsg::Spawned { .. } | ServerMsg::Error { .. }),
+        TIMEOUT,
+    )
+    .await;
+    let Some(ServerMsg::Spawned { session, .. }) = reply else {
+        panic!("expected spawned, got {reply:?}");
+    };
+    assert_eq!(session.project.as_deref(), Some("Initech"));
+    assert_eq!(session.task.as_deref(), Some("Fix bug"));
+    let listed = hub.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].project.as_deref(), Some("Initech"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_spawn_echoes_its_request() {
     let tools = tempfile::tempdir().unwrap();
     let fake = fake_direnv(
