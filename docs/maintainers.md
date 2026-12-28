@@ -57,9 +57,9 @@ belonging to another active worker is never a claim. A prior eligible branch or
 PR still in **Backlog** or **Todo** goes through the same claim step before resuming.
 Skip issues with a missing status or any other status.
 
-The schedule is in **Vilicus → Controller → Scheduler**. It targets the persistent
+The schedule is in **Vilicus → Controller → Schedules**. It targets the persistent
 **GitHub issue queue (automatic review)** worker on the controller's machine.
-Use **Run now** for an immediate pass or clear **Enabled** to pause polling.
+Use **Run now** for an immediate pass or turn its switch off to pause polling.
 If the worker session has ended, start a replacement Codex worker for this
 project with `--approve-for-me` and change the existing schedule's destination
 to that worker. Its host needs Git and GitHub CLI access to this repository.

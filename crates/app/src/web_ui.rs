@@ -81,7 +81,7 @@ impl Controls {
     }
 
     pub fn show(&mut self, ui: &mut Ui, status: &Status) {
-        use crate::settings::{button, hint};
+        use crate::dialog::{button, hint};
         match status {
             Status::OlderHelper => {
                 hint(

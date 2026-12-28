@@ -5,6 +5,7 @@ mod attention;
 mod autofit;
 mod config;
 mod controller_form;
+mod dialog;
 mod downloads;
 #[cfg(unix)]
 mod external_terminal;

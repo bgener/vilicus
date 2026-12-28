@@ -9,30 +9,34 @@ use std::collections::HashMap;
 
 use crate::project_form::FormReply;
 use eframe::egui::{
-    self, Button, ComboBox, Id, Key, Label, Modal, Modifiers, RichText, TextEdit, Ui,
+    self, Align, ComboBox, Key, Label, Modifiers, Response, RichText, TextEdit, Ui,
 };
 use vilicus_client::{
     AgentProvider, ControllerClaim, ControllerInfo, ControllerSettings, Outcome, RequestId,
 };
-use vilicus_client::{PromptSchedule, SchedulePatch, Uuid};
+use vilicus_client::{PromptSchedule, SchedulePatch, Uuid, cron::Cron};
 
 mod scheduler;
 
 use crate::{
-    sidebar::{ERROR, entered},
+    dialog,
+    sidebar::entered,
     theme::{self, color},
     tree::{self, MachineView},
 };
 
 /// The helper's limit on the user's instructions, in characters.
 const INSTRUCTIONS_MAX: usize = 20_000;
+/// The helper's limit on a schedule's prompt, in bytes.
+const PROMPT_MAX: usize = 16 * 1024;
 /// A project controller's summary time until the user picks another.
 const DEFAULT_SUMMARY_TIME: &str = "09:00";
-const FORM_WIDTH: f32 = 420.0;
 
 /// What a controller row's menu and the root row ask the app for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControllerAction {
+    /// "Edit…" of the controller of the project with this key: its form, on the Controller tab.
+    Edit(String),
     SuggestAutomations {
         machine: usize,
         project: String,
@@ -244,10 +248,10 @@ impl ControllerForm {
     /// Why these settings would be refused, with the helper's own sentences. `root`: the root
     /// controller (no summary time; a folder while it is on). Whether the project has a
     /// folder on the machine is the helper's to say.
-    pub fn check(&self, root: bool) -> Result<(), String> {
-        for schedule in self.schedules.iter().flatten() {
-            schedule.validate(root)?;
-        }
+    pub fn problems(&self, root: bool) -> Vec<Problem> {
+        let mut problems: Vec<Problem> = (self.schedules.iter().flatten())
+            .filter_map(|s| schedule_problem(s, root))
+            .collect();
         if !root {
             let time = self.summary_time.trim();
             let two = |part: &str, below: u8| {
@@ -255,18 +259,26 @@ impl ControllerForm {
                     && part.bytes().all(|b| b.is_ascii_digit())
                     && part.parse::<u8>().is_ok_and(|n| n < below)
             };
-            match time.split_once(':') {
-                Some((h, m)) if two(h, 24) && two(m, 60) => {}
-                _ => return Err("Summary time must look like 09:00".into()),
+            if !(time.split_once(':')).is_some_and(|(h, m)| two(h, 24) && two(m, 60)) {
+                problems.push(Problem::new(
+                    Place::SummaryTime,
+                    "Summary time must look like 09:00",
+                ));
             }
         }
         if self.instructions.chars().count() > INSTRUCTIONS_MAX {
-            return Err("Instructions must be at most 20,000 characters".into());
+            problems.push(Problem::new(
+                Place::Instructions,
+                "Instructions must be at most 20,000 characters",
+            ));
         }
         if root && self.on && self.folder.trim().is_empty() {
-            return Err("The root controller needs a folder".into());
+            problems.push(Problem::new(
+                Place::RootFolder,
+                "The root controller needs a folder",
+            ));
         }
-        Ok(())
+        problems
     }
 
     /// The machine that has `project`'s controller (`None`: the root's) and what it holds: the
@@ -404,6 +416,27 @@ pub fn turned_off(info: &ControllerInfo) -> ControllerSettings {
     }
 }
 
+/// Why `schedule` would be refused, in the helper's words, and which of its fields it is about:
+/// the one `PromptSchedule::validate` checks first.
+fn schedule_problem(schedule: &PromptSchedule, root: bool) -> Option<Problem> {
+    let text = schedule.validate(root).err()?;
+    let prompt = &schedule.prompt;
+    let place = if schedule.minutes == 0 {
+        Place::Timing(schedule.id)
+    } else if prompt.trim().is_empty() || prompt.len() > PROMPT_MAX {
+        Place::Prompt(schedule.id)
+    } else if schedule
+        .cron
+        .as_deref()
+        .is_some_and(|c| Cron::parse(c).is_err())
+    {
+        Place::Timing(schedule.id)
+    } else {
+        Place::Target(schedule.id)
+    };
+    Some(Problem::new(place, text))
+}
+
 /// The machines that can take `project`'s controller (the root's when `None`): connected, with
 /// `controllers`, and for a project one that lists it.
 pub fn choices(project: Option<&str>, machines: &[MachineView]) -> Vec<usize> {
@@ -420,16 +453,137 @@ pub fn choices(project: Option<&str>, machines: &[MachineView]) -> Vec<usize> {
         .collect()
 }
 
-/// The project form's Controller section.
+/// A tab of the project form; the root controller's dialog has all but `General`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tab {
+    #[default]
+    General,
+    Controller,
+    Schedules,
+}
+
+/// What a problem is about: a field, or a tab as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Name,
+    /// Some folder, on any machine that can take the project.
+    Folders,
+    /// The folder on this machine.
+    Folder(usize),
+    /// The project, no field of it.
+    Project,
+    /// The controller, no field of it.
+    Controller,
+    RootFolder,
+    Instructions,
+    SummaryTime,
+    Timing(Uuid),
+    Prompt(Uuid),
+    Target(Uuid),
+}
+
+impl Place {
+    pub fn tab(self) -> Tab {
+        match self {
+            Place::Name | Place::Folders | Place::Folder(_) | Place::Project => Tab::General,
+            Place::Controller | Place::RootFolder | Place::Instructions | Place::SummaryTime => {
+                Tab::Controller
+            }
+            Place::Timing(_) | Place::Prompt(_) | Place::Target(_) => Tab::Schedules,
+        }
+    }
+
+    /// Whether the text shows at a field (else under the tabs' contents).
+    fn is_field(self) -> bool {
+        !matches!(self, Place::Project | Place::Controller)
+    }
+
+    pub fn schedule(self) -> Option<Uuid> {
+        match self {
+            Place::Timing(id) | Place::Prompt(id) | Place::Target(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// Why Save would send nothing, and where to fix it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub place: Place,
+    pub text: String,
+}
+
+impl Problem {
+    pub fn new(place: Place, text: impl Into<String>) -> Problem {
+        Problem {
+            place,
+            text: text.into(),
+        }
+    }
+
+    /// The one to show: the first on `tab`, else the first.
+    pub fn first(problems: &[Problem], tab: Tab) -> Option<&Problem> {
+        (problems.iter().find(|p| p.place.tab() == tab)).or(problems.first())
+    }
+}
+
+/// The problems as the fields draw them.
+pub struct Marks<'a> {
+    pub problems: &'a [Problem],
+    /// The field to scroll to and focus, once it is drawn.
+    pub jump: Option<Place>,
+}
+
+impl<'a> Marks<'a> {
+    pub fn at(&self, place: Place) -> Option<&'a str> {
+        let problem = self.problems.iter().find(|p| p.place == place)?;
+        Some(&problem.text)
+    }
+
+    /// Whether every problem shows at its field; the footer then only points to them.
+    pub fn at_fields(&self) -> bool {
+        !self.problems.is_empty() && self.problems.iter().all(|p| p.place.is_field())
+    }
+
+    pub fn in_tab(&self, tab: Tab) -> bool {
+        self.problems.iter().any(|p| p.place.tab() == tab)
+    }
+
+    fn in_schedule(&self, id: Uuid) -> bool {
+        (self.problems.iter()).any(|p| p.place.schedule() == Some(id))
+    }
+
+    pub fn reveal(&mut self, place: Place, field: &Response) {
+        if self.jump == Some(place) {
+            self.jump = None;
+            field.scroll_to_me(Some(Align::Center));
+            field.request_focus();
+        }
+    }
+}
+
+/// What a dialog says beside its buttons.
+pub fn footer_note(marks: &Marks, changed: bool) -> &'static str {
+    if marks.at_fields() {
+        "Fix the marked fields to save"
+    } else if changed {
+        "Unsaved changes"
+    } else {
+        ""
+    }
+}
+
+/// The project form's controller settings: its Controller and Schedules tabs.
 #[derive(Clone, Debug)]
 pub struct Section {
-    pub scheduler_open: bool,
     pub form: ControllerForm,
     /// The form as it opened (and as the machines last took it): nothing is sent while the
     /// form still equals it.
     pub initial: ControllerForm,
     /// Machines offered.
     pub choices: Vec<usize>,
+    /// The schedule open in the Schedules tab; `None`: the list.
+    pub schedule: Option<Uuid>,
     /// The requests of the last Save without an answer yet.
     pub pending: Vec<(usize, RequestId)>,
     /// What a machine answered to the last Save when it failed.
@@ -449,10 +603,10 @@ impl Section {
         }
         let form = ControllerForm::open(Some(project), machines, &choices);
         Some(Section {
-            scheduler_open: false,
             initial: form.clone(),
             form,
             choices,
+            schedule: None,
             pending: Vec::new(),
             error: None,
         })
@@ -465,13 +619,22 @@ impl Section {
         project: &str,
         opened: &str,
         machines: &[MachineView],
-    ) -> Result<Vec<ControllerRequest>, String> {
+    ) -> Result<Vec<ControllerRequest>, Vec<Problem>> {
         if self.form == self.initial {
             return Ok(Vec::new());
         }
-        self.form.check(false)?;
+        let problems = self.form.problems(false);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
         self.form
             .save_requests(&self.initial, Some(project), Some(opened), machines)
+            .map_err(|e| vec![Problem::new(Place::Controller, e)])
+    }
+
+    /// Takes in the schedule changes agents made meanwhile. Every frame, whichever tab shows.
+    pub fn refresh(&mut self, project: &str, machines: &[MachineView]) {
+        refresh(&mut self.form, &mut self.initial, Some(project), machines);
     }
 
     /// A machine's answer to the last Save.
@@ -495,30 +658,77 @@ impl Section {
     }
 }
 
-fn dim(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(12.0).color(color(theme::TEXT_DIM))
-}
-
-/// The fields of a controller form: On, Machine (a choice only with several), the root's
-/// Folder, Instructions and a project controller's Summary time. Returns Enter and a requested schedule run.
-fn fields(
-    ui: &mut Ui,
+/// Merges the schedules `machines` have now into `form` (`refresh_schedules`), and into
+/// `initial`, so that they don't count as the user's changes.
+fn refresh(
     form: &mut ControllerForm,
-    scheduler_open: &mut bool,
+    initial: &mut ControllerForm,
     project: Option<&str>,
-    choices: &[usize],
     machines: &[MachineView],
-) -> (bool, Option<Uuid>) {
-    let root = project.is_none();
+) {
     if let Some((_, current, _)) = ControllerForm::current_ref(project, machines) {
         form.refresh_schedules(&current.settings.schedules);
     }
-    let mut submit = false;
-    ui.checkbox(&mut form.on, "On").on_hover_text(if root {
-        "Run the root controller on the chosen machine"
+    if initial.saved_schedules != form.saved_schedules {
+        initial.schedules.clone_from(&form.saved_schedules);
+        initial.saved_schedules.clone_from(&form.saved_schedules);
+    }
+}
+
+fn dim(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(13.0).color(color(theme::TEXT_DIM))
+}
+
+fn note(ui: &mut Ui, text: impl Into<String>) {
+    ui.add(Label::new(dim(text)).wrap());
+}
+
+/// Whether the Schedules tab is there: the controller's machine runs schedules, or it has some.
+pub fn has_schedules(form: &ControllerForm, machines: &[MachineView]) -> bool {
+    machines
+        .get(form.machine)
+        .is_some_and(|v| v.scheduler || form.schedules.as_ref().is_some_and(|s| !s.is_empty()))
+}
+
+/// The Controller and Schedules tabs as the tab row shows them. `failed`: a machine refused the
+/// last Save.
+pub fn tab_labels(
+    form: &ControllerForm,
+    machines: &[MachineView],
+    marks: &Marks,
+    failed: bool,
+) -> Vec<(Tab, String, bool)> {
+    let controller = marks.in_tab(Tab::Controller) || failed;
+    let mut tabs = vec![(Tab::Controller, "Controller".to_owned(), controller)];
+    if has_schedules(form, machines) {
+        let label = match form.schedules.as_ref().map_or(0, Vec::len) {
+            0 => "Schedules".to_owned(),
+            n => format!("Schedules ({n})"),
+        };
+        tabs.push((Tab::Schedules, label, marks.in_tab(Tab::Schedules)));
+    }
+    tabs
+}
+
+/// Where the controller runs and as what: On, Machine (a choice only with several), the
+/// provider, and the root's Folder. True on Enter.
+fn runs_card(
+    ui: &mut Ui,
+    form: &mut ControllerForm,
+    project: Option<&str>,
+    choices: &[usize],
+    machines: &[MachineView],
+    marks: &mut Marks,
+) -> bool {
+    let root = project.is_none();
+    let detail = if root {
+        "Watches every project's controller and answers to you."
     } else {
-        "Run this project's controller on the chosen machine"
-    });
+        "Supervises this project's sessions, runs its schedules and reports to you."
+    };
+    if dialog::toggle(ui, "Run the controller", detail, form.on) {
+        form.on = !form.on;
+    }
     let name = |m: usize| machines.get(m).map_or("?", |v| v.name.as_str());
     // The machine that has it now stays chosen, even when it is offline: only the user moves
     // the controller.
@@ -529,195 +739,210 @@ fn fields(
             format!("{} (offline)", name(m))
         }
     };
-    if choices.is_empty() || choices == [form.machine] {
-        ui.label(dim(format!("Machine: {}", label(form.machine))));
-    } else {
-        ui.horizontal(|ui| {
-            ui.label(dim("Machine"));
-            ComboBox::from_id_salt("controller machine")
-                .selected_text(label(form.machine))
-                .show_ui(ui, |ui| {
-                    let current = form.machine;
-                    if !choices.contains(&current) {
-                        ui.selectable_value(&mut form.machine, current, label(current));
-                    }
-                    for &m in choices {
-                        ui.selectable_value(&mut form.machine, m, name(m));
-                    }
-                });
-        });
-    }
-    if let Some(machine) = machines.get(form.machine)
-        && (machine.scheduler || form.schedules.as_ref().is_some_and(|s| !s.is_empty()))
-    {
-        ui.horizontal(|ui| {
-            ui.selectable_value(scheduler_open, false, "Settings");
-            ui.selectable_value(scheduler_open, true, "Scheduler");
-        });
-        if *scheduler_open {
-            return (false, scheduler::editor(ui, form, machine, project));
+    ui.add_space(4.0);
+    dialog::field(ui, "Machine", None, |ui| {
+        if choices.is_empty() || choices == [form.machine] {
+            return ui.label(label(form.machine));
         }
-    }
+        ComboBox::from_id_salt("controller machine")
+            .width(ui.available_width().min(320.0))
+            .truncate()
+            .selected_text(label(form.machine))
+            .show_ui(ui, |ui| {
+                let current = form.machine;
+                if !choices.contains(&current) {
+                    ui.selectable_value(&mut form.machine, current, label(current));
+                }
+                for &m in choices {
+                    ui.selectable_value(&mut form.machine, m, name(m));
+                }
+            })
+            .response
+    });
     let has_codex = machines
         .get(form.machine)
         .is_some_and(|v| v.codex_controllers);
     if has_codex || form.provider == AgentProvider::Codex {
-        ui.horizontal(|ui| {
-            ui.label(dim("Provider"));
-            ui.selectable_value(&mut form.provider, AgentProvider::Claude, "Claude");
-            ui.add_enabled_ui(has_codex, |ui| {
-                ui.selectable_value(&mut form.provider, AgentProvider::Codex, "Codex");
-            });
+        ui.add_space(4.0);
+        dialog::field(ui, "Provider", None, |ui| {
+            provider_choice(ui, &mut form.provider, has_codex)
         });
         if form.provider == AgentProvider::Codex && has_codex {
-            ui.checkbox(&mut form.codex_skip_permissions, "Skip permissions")
-                .on_hover_text("Disable approvals and sandboxing for this Codex controller");
+            ui.add_space(4.0);
+            if dialog::toggle(
+                ui,
+                "Skip permissions",
+                "Disable approvals and sandboxing for this Codex controller.",
+                form.codex_skip_permissions,
+            ) {
+                form.codex_skip_permissions = !form.codex_skip_permissions;
+            }
         }
         if form.provider == AgentProvider::Codex && !has_codex {
-            ui.label(dim(
+            note(
+                ui,
                 "Choose a machine that supports Codex controllers, or select Claude.",
-            ));
+            );
         }
     }
-    if root {
-        ui.add_space(4.0);
-        ui.label(dim("Folder"));
-        let folder_id = ui.scope_id().with("controller folder");
-        let r = crate::privacy::edit(ui, &mut form.folder, |value| {
-            TextEdit::singleline(value)
-                .id(folder_id)
-                .hint_text(r"e.g. C:\Work")
-                .desired_width(f32::INFINITY)
-        });
-        submit |= entered(ui, &r);
+    if !root {
+        return false;
     }
     ui.add_space(4.0);
-    ui.label(dim("Instructions"));
-    let instructions_id = ui.scope_id().with("controller instructions");
-    crate::privacy::edit(ui, &mut form.instructions, |value| {
-        TextEdit::multiline(value)
-            .id(instructions_id)
-            .hint_text(if root {
-                "What the controller should know and do"
-            } else {
-                "Describe the project, tasks to start, and how often to repeat them. For example, every 30 minutes review teammates’ PRs. Approve if there are no must-fix issues, otherwise post review comments."
-            })
-            .desired_rows(5)
-            .desired_width(f32::INFINITY)
+    let id = ui.scope_id().with("controller folder");
+    let problem = marks.at(Place::RootFolder);
+    let r = dialog::field(ui, "Folder", problem, |ui| {
+        crate::privacy::edit(ui, &mut form.folder, |value| {
+            dialog::line(TextEdit::singleline(value).id(id)).hint_text(r"e.g. C:\Work")
+        })
     });
-    if !root {
-        ui.add_space(4.0);
-        ui.label(dim("Summary time (Monday to Friday)"));
-        let r = ui.add(
-            TextEdit::singleline(&mut form.summary_time)
-                .id(ui.scope_id().with("controller summary time"))
-                .hint_text(DEFAULT_SUMMARY_TIME)
-                .desired_width(80.0),
-        );
-        submit |= entered(ui, &r);
-    }
-    (submit, None)
+    marks.reveal(Place::RootFolder, &r);
+    entered(ui, &r)
 }
 
-/// The project form's Controller block for the existing project `project`: the fields, "Summary
-/// now" (while the controller runs) and what a machine answered. Returns whether Enter was
-/// pressed in a field, and the requested one-off action.
+/// Claude or Codex, side by side.
+fn provider_choice(ui: &mut Ui, provider: &mut AgentProvider, codex: bool) -> Response {
+    ui.horizontal(|ui| {
+        if dialog::choice(ui, *provider == AgentProvider::Claude, "Claude") {
+            *provider = AgentProvider::Claude;
+        }
+        ui.add_enabled_ui(codex, |ui| {
+            if dialog::choice(ui, *provider == AgentProvider::Codex, "Codex") {
+                *provider = AgentProvider::Codex;
+            }
+        });
+    })
+    .response
+}
+
+fn instructions_field(ui: &mut Ui, form: &mut ControllerForm, root: bool, marks: &mut Marks) {
+    let id = ui.scope_id().with("controller instructions");
+    let problem = marks.at(Place::Instructions);
+    let r = dialog::field(ui, "Instructions", problem, |ui| {
+        dialog::long_text(ui, "instructions", 240.0, |ui| {
+            crate::privacy::edit(ui, &mut form.instructions, |value| {
+                dialog::multiline(TextEdit::multiline(value))
+                    .id(id)
+                    .hint_text(if root {
+                        "What the controller should know and do"
+                    } else {
+                        "Describe the project, tasks to start, and how often to repeat them. For example, every 30 minutes review teammates’ PRs. Approve if there are no must-fix issues, otherwise post review comments."
+                    })
+                    .desired_rows(6)
+            })
+        })
+    });
+    marks.reveal(Place::Instructions, &r);
+}
+
+/// The project form's `tab` (Controller or Schedules) for the existing project `project`.
+/// Returns whether Enter was pressed in a field, and the requested one-off action.
 pub fn section_ui(
     ui: &mut Ui,
     section: &mut Section,
+    tab: Tab,
     project: &str,
     machines: &[MachineView],
     waiting: bool,
+    marks: &mut Marks,
 ) -> (bool, Option<FormReply>) {
-    if !section.scheduler_open {
-        ui.add_space(10.0);
-        ui.separator();
-        ui.label(RichText::new("Controller").size(14.0).strong());
-        ui.add_space(4.0);
-    }
-    let (submit, run) = ui
-        .add_enabled_ui(!waiting, |ui| {
-            fields(
+    if tab == Tab::Schedules {
+        let form = &mut section.form;
+        let run = machines.get(form.machine).and_then(|machine| {
+            scheduler::show(
                 ui,
-                &mut section.form,
-                &mut section.scheduler_open,
+                form,
+                &mut section.schedule,
+                machine,
                 Some(project),
-                &section.choices,
-                machines,
+                marks,
             )
-        })
-        .inner;
-    if section.initial.saved_schedules != section.form.saved_schedules {
-        section
-            .initial
-            .schedules
-            .clone_from(&section.form.saved_schedules);
-        section
-            .initial
-            .saved_schedules
-            .clone_from(&section.form.saved_schedules);
+        });
+        let action = run.map(|id| FormReply::RunSchedule {
+            machine: section.form.machine,
+            project: project.to_owned(),
+            id,
+        });
+        return (false, action);
     }
-    if section.initial.on
-        && section.form.on
-        && section.form.instructions != section.initial.instructions
-    {
-        ui.label(dim(
-            "Saving these instructions restarts the project controller.",
-        ));
-    }
-    // The summary comes from the controller that runs now, wherever it is.
-    let mut action = run.map(|id| FormReply::RunSchedule {
-        machine: section.form.machine,
-        project: project.to_owned(),
-        id,
+    dialog::card(ui, |ui| {
+        runs_card(
+            ui,
+            &mut section.form,
+            Some(project),
+            &section.choices,
+            machines,
+            marks,
+        )
     });
-    if !section.scheduler_open {
-        let running = ControllerForm::current(Some(project), machines)
-            .filter(|(_, c)| c.settings.on && c.session.is_some());
-        ui.add_space(4.0);
-        let button = ui.add_enabled(running.is_some() && !waiting, Button::new("Summary now"));
-        let button = if running.is_some() {
-            button.on_hover_text("Ask the controller for its standup summary now")
-        } else {
-            button.on_disabled_hover_text("The controller isn't running")
-        };
-        if button.clicked()
-            && let Some((machine, _)) = running
+    dialog::card(ui, |ui| {
+        instructions_field(ui, &mut section.form, false, marks);
+        if section.initial.on
+            && section.form.on
+            && section.form.instructions != section.initial.instructions
         {
-            action = Some(FormReply::SummaryNow {
+            note(
+                ui,
+                "Saving these instructions restarts the project controller.",
+            );
+        }
+    });
+    // The summary comes from the controller that runs now, wherever it is.
+    let running = ControllerForm::current(Some(project), machines)
+        .filter(|(_, c)| c.settings.on && c.session.is_some());
+    dialog::card(ui, |ui| {
+        let problem = marks.at(Place::SummaryTime);
+        let mut ask = false;
+        let r = dialog::field(ui, "Summary time (Monday to Friday)", problem, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    dialog::line(TextEdit::singleline(&mut section.form.summary_time))
+                        .id(ui.scope_id().with("controller summary time"))
+                        .hint_text(DEFAULT_SUMMARY_TIME)
+                        .desired_width(80.0),
+                );
+                let button = ui.add_enabled(
+                    running.is_some() && !waiting,
+                    dialog::button("Summary now", false),
+                );
+                ask = if running.is_some() {
+                    button.on_hover_text("Ask the controller for its standup summary now")
+                } else {
+                    button.on_disabled_hover_text("The controller isn't running")
+                }
+                .clicked();
+                r
+            })
+            .inner
+        });
+        marks.reveal(Place::SummaryTime, &r);
+        let action = running
+            .filter(|_| ask)
+            .map(|(machine, _)| FormReply::SummaryNow {
                 machine,
                 project: project.to_owned(),
             });
-        }
-    }
-    if waiting {
-        ui.label(dim("Saving…"));
-    }
-    if let Some(e) = &section.error {
-        ui.add(
-            Label::new(
-                RichText::new(crate::privacy::text(ui.ctx(), e))
-                    .size(12.0)
-                    .color(ERROR),
-            )
-            .wrap(),
-        );
-    }
-    (submit, action)
+        (entered(ui, &r), action)
+    })
 }
 
-/// The root controller's dialog: On, Machine, Folder and Instructions.
+/// The root controller's dialog: On, Machine, Folder and Instructions, and its schedules.
 #[derive(Clone, Debug)]
 pub struct RootDialog {
-    pub scheduler_open: bool,
+    pub tab: Tab,
     pub form: ControllerForm,
     /// The form as it opened: Save may turn off a root controller whose machine is away.
     pub initial: ControllerForm,
     pub choices: Vec<usize>,
+    /// The schedule open in the Schedules tab; `None`: the list.
+    pub schedule: Option<Uuid>,
     /// The requests of the last Save without an answer yet.
     pub pending: Vec<(usize, RequestId)>,
     /// Why Save sent nothing, or what a machine answered.
     pub error: Option<String>,
+    /// Save was refused: its problems show until they are fixed.
+    checked: bool,
+    jump: Option<Place>,
 }
 
 /// What the user did in the root dialog.
@@ -738,12 +963,15 @@ impl RootDialog {
         let choices = choices(None, machines);
         let form = ControllerForm::open(None, machines, &choices);
         RootDialog {
-            scheduler_open: false,
+            tab: Tab::Controller,
             initial: form.clone(),
             form,
             choices,
+            schedule: None,
             pending: Vec::new(),
             error: None,
+            checked: false,
+            jump: None,
         }
     }
 
@@ -772,72 +1000,97 @@ impl RootDialog {
         }
         answered && self.pending.is_empty() && self.error.is_none()
     }
+
+    fn plan(&self, machines: &[MachineView]) -> Result<Vec<ControllerRequest>, Vec<Problem>> {
+        let problems = self.form.problems(true);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        (self.form)
+            .save_requests(&self.initial, None, None, machines)
+            .map_err(|e| vec![Problem::new(Place::Controller, e)])
+    }
 }
 
-/// The root controller's dialog over the window. Save checks it (`ControllerForm::check`).
+const ROOT: &str = "root controller";
+
+/// The root controller's dialog over the window. Save checks it (`ControllerForm::problems`).
 pub fn show_root(
     ctx: &egui::Context,
     dialog: &mut RootDialog,
     machines: &[MachineView],
 ) -> Option<RootReply> {
     let waiting = !dialog.pending.is_empty();
+    refresh(&mut dialog.form, &mut dialog.initial, None, machines);
     // Its machine away, a root controller that is on can still be turned off (`save_requests`).
     let usable = dialog.choices.contains(&dialog.form.machine)
         || (dialog.form)
             .away_turn_off(&dialog.initial, None, machines)
             .is_some();
+    let mut problems = Vec::new();
+    if dialog.checked {
+        problems = dialog.plan(machines).err().unwrap_or_default();
+        dialog.checked = !problems.is_empty();
+        dialog.error = Problem::first(&problems, dialog.tab).map(|p| p.text.clone());
+    }
+    let mut marks = Marks {
+        problems: &problems,
+        jump: dialog.jump.take(),
+    };
+    let refused = dialog.error.is_some() && problems.is_empty();
+    let tabs = tab_labels(&dialog.form, machines, &marks, refused);
+    if !tabs.iter().any(|t| t.0 == dialog.tab) {
+        dialog.tab = Tab::Controller;
+    }
     let mut run = None;
-    let resp = Modal::new(Id::unique("root controller")).show(ctx, |ui| {
-        ui.set_width(FORM_WIDTH);
-        ui.label(RichText::new("Root controller").size(16.0).strong());
-        ui.add_space(4.0);
-        ui.add(
-            Label::new(dim(
-                "Watches every project's controller and answers to you. It works in this folder.",
-            ))
-            .wrap(),
-        );
-        ui.add_space(8.0);
-        let mut submit = false;
-        ui.add_enabled_ui(!waiting, |ui| {
-            if !usable {
-                // Saving would send it to a machine that is away or can't run it.
-                ui.label(dim(if dialog.choices.is_empty() {
-                    "No connected machine can run it"
-                } else {
-                    "Choose a connected machine"
-                }));
-            }
-            (submit, run) = fields(
-                ui,
-                &mut dialog.form,
-                &mut dialog.scheduler_open,
-                None,
-                &dialog.choices,
-                machines,
-            );
-        });
-        if let Some(e) = &dialog.error {
-            ui.add_space(4.0);
-            ui.add(
-                Label::new(
-                    RichText::new(crate::privacy::text(ui.ctx(), e))
-                        .size(12.0)
-                        .color(ERROR),
-                )
-                .wrap(),
-            );
+    let resp = dialog::modal(ctx, ROOT).show(ctx, |ui| {
+        dialog::begin(ui);
+        let close = dialog::title(ui, "Root controller", None);
+        if tabs.len() > 1 {
+            dialog::tabs(ui, &mut dialog.tab, &tabs);
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        let mut submit = false;
+        let shows = (dialog.tab, dialog.schedule);
+        dialog::body(ui, ROOT, shows, tabs.len() > 1, |ui| {
+            if !waiting && !usable {
+                // Saving would send it to a machine that is away or can't run it.
+                note(
+                    ui,
+                    if dialog.choices.is_empty() {
+                        "No connected machine can run it"
+                    } else {
+                        "Choose a connected machine"
+                    },
+                );
+            }
+            ui.add_enabled_ui(!waiting, |ui| {
+                let form = &mut dialog.form;
+                if dialog.tab == Tab::Schedules {
+                    if let Some(machine) = machines.get(form.machine) {
+                        let open = &mut dialog.schedule;
+                        run = scheduler::show(ui, form, open, machine, None, &mut marks);
+                    }
+                    return;
+                }
+                submit = dialog::card(ui, |ui| {
+                    runs_card(ui, form, None, &dialog.choices, machines, &mut marks)
+                });
+                dialog::card(ui, |ui| instructions_field(ui, form, true, &mut marks));
+            });
+        });
+        // A new schedule's prompt is next frame's.
+        dialog.jump = marks.jump.filter(|p| p.schedule().is_some());
+        dialog::footer(ui, ROOT, |ui| {
+            if let Some(e) = dialog.error.as_ref().filter(|_| !marks.at_fields()) {
+                dialog::error(ui, e);
+            }
             let text = if waiting { "Saving…" } else { "Save" };
-            let save = ui
-                .add_enabled(!waiting && usable, Button::new(text))
-                .clicked();
-            let cancel = ui.button("Cancel").clicked();
-            (submit || save, cancel)
+            let changed = dialog.form != dialog.initial;
+            let note = footer_note(&marks, changed);
+            let (save, cancel) = dialog::save_or_cancel(ui, text, !waiting && usable, note, None);
+            (submit || save, cancel || close)
         })
-        .inner
     });
     let (submit, cancel) = resp.inner;
     let escape = resp.is_top_modal
@@ -853,15 +1106,21 @@ pub fn show_root(
         });
     }
     if submit && !waiting && usable {
-        match dialog.form.check(true) {
-            Ok(()) => {
+        match dialog.plan(machines) {
+            Ok(requests) => {
                 dialog.error = None;
-                match (dialog.form).save_requests(&dialog.initial, None, None, machines) {
-                    Ok(requests) => return Some(RootReply::Save(requests)),
-                    Err(e) => dialog.error = Some(e),
+                dialog.checked = false;
+                return Some(RootReply::Save(requests));
+            }
+            Err(problems) => {
+                if let Some(p) = Problem::first(&problems, dialog.tab) {
+                    dialog.checked = true;
+                    dialog.error = Some(p.text.clone());
+                    dialog.jump = Some(p.place);
+                    dialog.tab = p.place.tab();
+                    dialog.schedule = p.place.schedule().or(dialog.schedule);
                 }
             }
-            Err(e) => dialog.error = Some(e),
         }
     }
     None
@@ -1013,35 +1272,40 @@ mod tests {
     #[test]
     fn check_uses_the_helpers_sentences() {
         let mut form = ControllerForm::new(0);
-        assert_eq!(form.check(false), Ok(()));
+        assert_eq!(check(&form, false), Ok(()));
         for bad in ["9:00", "24:00", "12:60", "ab:cd", "", "09:00:00", "0900"] {
             form.summary_time = bad.into();
             assert_eq!(
-                form.check(false),
+                check(&form, false),
                 Err("Summary time must look like 09:00".to_owned()),
                 "{bad:?}"
             );
         }
         form.summary_time = " 07:30 ".into();
-        assert_eq!(form.check(false), Ok(()));
+        assert_eq!(check(&form, false), Ok(()));
         // The root has no summary time.
         form.summary_time.clear();
-        assert_eq!(form.check(true), Ok(()));
+        assert_eq!(check(&form, true), Ok(()));
         form.instructions = "é".repeat(20_001);
         assert_eq!(
-            form.check(true),
+            check(&form, true),
             Err("Instructions must be at most 20,000 characters".to_owned())
         );
         form.instructions = "é".repeat(20_000);
-        assert_eq!(form.check(true), Ok(()));
+        assert_eq!(check(&form, true), Ok(()));
         // A folder, only while the root is on.
         form.on = true;
         assert_eq!(
-            form.check(true),
+            check(&form, true),
             Err("The root controller needs a folder".to_owned())
         );
         form.folder = r"C:\Work".into();
-        assert_eq!(form.check(true), Ok(()));
+        assert_eq!(check(&form, true), Ok(()));
+    }
+
+    fn check(form: &ControllerForm, root: bool) -> Result<(), String> {
+        let first = form.problems(root).into_iter().next();
+        first.map_or(Ok(()), |p| Err(p.text))
     }
 
     /// Frames of the root dialog with `events`; its replies and the last frame's texts.
@@ -1158,7 +1422,8 @@ mod tests {
         );
         let machines = [machine("Desk", vec![controller])];
         let mut dialog = RootDialog::open(&machines);
-        dialog.scheduler_open = true;
+        dialog.tab = Tab::Schedules;
+        dialog.schedule = Some(id);
         let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, vec![vec![], vec![]]);
         let run = find_text(&shapes, "Run now").unwrap();
         let (replies, _) = root_frames(&ctx, &mut dialog, &machines, click(run.center()));
@@ -1168,10 +1433,11 @@ mod tests {
         assert!(replies.is_empty());
     }
 
-    /// Frames of Acme's scheduler with `events`; the last frame's texts.
+    /// Frames of Acme's schedules with `events`, `open` in the editor; the last frame's texts.
     fn editor_frames(
         ctx: &egui::Context,
         form: &mut ControllerForm,
+        open: &mut Option<Uuid>,
         machine: &MachineView,
         events: Vec<Vec<egui::Event>>,
     ) -> Vec<egui::epaint::ClippedShape> {
@@ -1186,7 +1452,12 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                scheduler::editor(ui, form, machine, Some("Acme"));
+                let mut marks = Marks {
+                    problems: &[],
+                    jump: None,
+                };
+                dialog::controls(ui);
+                scheduler::show(ui, form, open, machine, Some("Acme"), &mut marks);
             });
             shapes = std::mem::take(&mut out.shapes);
             out.drop_without_applying_deltas();
@@ -1197,6 +1468,7 @@ mod tests {
     #[test]
     fn project_schedules_offer_skip_permissions_on_by_default() {
         let ctx = egui::Context::default();
+        let mut open = None;
         let idle = || vec![vec![], vec![]];
         let skip = |form: &ControllerForm| form.schedules.as_ref().unwrap()[0].skip_permissions;
         let codex_form = || {
@@ -1207,34 +1479,34 @@ mod tests {
         };
         let mut desk = machine("Desk", vec![]);
         let mut form = codex_form();
-        let shapes = editor_frames(&ctx, &mut form, &desk, idle());
-        let add = find_text(&shapes, "Add schedule").unwrap();
-        let shapes = editor_frames(&ctx, &mut form, &desk, click(add.center()));
+        let shapes = editor_frames(&ctx, &mut form, &mut open, &desk, idle());
+        let add = find_text(&shapes, "+ Add schedule").unwrap();
+        let shapes = editor_frames(&ctx, &mut form, &mut open, &desk, click(add.center()));
         assert_eq!(skip(&form), Some(true));
         let tick = find_text(&shapes, "Skip permissions").expect("the checkbox");
-        editor_frames(&ctx, &mut form, &desk, click(tick.center()));
+        editor_frames(&ctx, &mut form, &mut open, &desk, click(tick.center()));
         assert_eq!(skip(&form), Some(false));
         form.schedules.as_mut().unwrap()[0].target = vilicus_client::ScheduleTarget::NewSession {
             task: "Logs".into(),
             provider: AgentProvider::Claude,
         };
-        let shapes = editor_frames(&ctx, &mut form, &desk, idle());
+        let shapes = editor_frames(&ctx, &mut form, &mut open, &desk, idle());
         assert!(find_text(&shapes, "Skip permissions").is_some());
         assert_eq!(skip(&form), Some(false));
 
         // A helper without the choice: no checkbox, nothing stored, the old note.
         desk.schedule_permissions = false;
         let mut form = codex_form();
-        let shapes = editor_frames(&ctx, &mut form, &desk, idle());
-        let add = find_text(&shapes, "Add schedule").unwrap();
-        let shapes = editor_frames(&ctx, &mut form, &desk, click(add.center()));
+        let shapes = editor_frames(&ctx, &mut form, &mut open, &desk, idle());
+        let add = find_text(&shapes, "+ Add schedule").unwrap();
+        let shapes = editor_frames(&ctx, &mut form, &mut open, &desk, click(add.center()));
         assert_eq!(skip(&form), None);
         assert!(find_text(&shapes, "Skip permissions").is_none());
         form.schedules.as_mut().unwrap()[0].target = vilicus_client::ScheduleTarget::NewSession {
             task: "Logs".into(),
             provider: AgentProvider::Codex,
         };
-        let shapes = editor_frames(&ctx, &mut form, &desk, idle());
+        let shapes = editor_frames(&ctx, &mut form, &mut open, &desk, idle());
         assert!(find_text(&shapes, "Skip permissions").is_none());
         assert!(
             find_text(
@@ -1251,12 +1523,12 @@ mod tests {
         let machines = [machine("Desk", vec![])];
         let mut dialog = RootDialog::open(&machines);
         let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, vec![vec![], vec![]]);
-        let tab = find_text(&shapes, "Scheduler").unwrap();
+        let tab = find_text(&shapes, "Schedules").unwrap();
         let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, click(tab.center()));
-        let add = find_text(&shapes, "Add schedule").unwrap();
+        let add = find_text(&shapes, "+ Add schedule").unwrap();
         let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, click(add.center()));
         assert!(find_text(&shapes, "Prompt").is_some());
-        assert!(dialog.form.check(true).is_err());
+        assert!(check(&dialog.form, true).is_err());
         dialog.form.schedules.as_mut().unwrap()[0].prompt = "Read the project reports".into();
         let save = find_text(&shapes, "Save").unwrap();
         let (replies, _) = root_frames(&ctx, &mut dialog, &machines, click(save.center()));
@@ -1269,6 +1541,47 @@ mod tests {
         let schedule = &settings.schedules.as_ref().unwrap()[0];
         assert_eq!(schedule.minutes, 30);
         assert_eq!(schedule.prompt, "Read the project reports");
+    }
+
+    #[test]
+    fn the_root_dialog_keeps_its_buttons_and_opens_a_refused_field() {
+        let ctx = egui::Context::default();
+        let mut root = info(None, true, 1);
+        root.settings.folder = Some(r"C:\Work".into());
+        root.settings.instructions = "Watch everything.\n".repeat(900);
+        root.settings.schedules = Some(vec![PromptSchedule {
+            cron: None,
+            id: Uuid::from_u128(1),
+            enabled: true,
+            minutes: 30,
+            prompt: "x".repeat(15_000),
+            target: vilicus_client::ScheduleTarget::Controller,
+            skip_permissions: None,
+        }]);
+        let machines = [machine("Desk", vec![root])];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 900.0));
+        let mut dialog = RootDialog::open(&machines);
+        for (tab, schedule) in [
+            (Tab::Controller, None),
+            (Tab::Schedules, None),
+            (Tab::Schedules, Some(Uuid::from_u128(1))),
+        ] {
+            (dialog.tab, dialog.schedule) = (tab, schedule);
+            let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, vec![vec![]; 3]);
+            for text in ["Root controller", "Schedules (1)", "Save", "Cancel"] {
+                let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text}: {tab:?}"));
+                assert!(screen.contains_rect(at), "{text}: {tab:?}");
+            }
+        }
+        // Its folder is on the other tab: Save opens that and says so there.
+        dialog.form.folder.clear();
+        let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, vec![vec![]; 3]);
+        let save = find_text(&shapes, "Save").unwrap();
+        let (replies, _) = root_frames(&ctx, &mut dialog, &machines, click(save.center()));
+        assert!(replies.is_empty(), "{replies:?}");
+        assert_eq!(dialog.tab, Tab::Controller);
+        let (_, shapes) = root_frames(&ctx, &mut dialog, &machines, vec![vec![]; 3]);
+        assert!(find_text(&shapes, "The root controller needs a folder").is_some());
     }
 
     #[test]
@@ -1586,7 +1899,8 @@ mod tests {
         let mut edited = off.clone();
         edited.form.instructions = "new".into();
         let why = edited.save("Acme", "Acme", &machines).unwrap_err();
-        assert!(why.starts_with("Laptop is offline"), "{why}");
+        assert!(why[0].text.starts_with("Laptop is offline"), "{why:?}");
+        assert_eq!(why[0].place, Place::Controller);
         // Changed while still on: to its machine, which fails there as offline (as before).
         let mut on = section.clone();
         on.form.instructions = "new".into();

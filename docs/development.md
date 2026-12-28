@@ -101,7 +101,7 @@ folder Claude does not trust yet), and a second machine of your network for step
    EARLIER, chips, a reply field with **Send** and **Dismiss**, **Copy** on summaries and `↗`
    links (http and https only).
 5. **Controller settings.** The project's `Controller` row is first, with the notes `no summary
-   today` or `gave up` when they apply. Its form's **Controller** section has **On**, **Machine**
+   today` or `gave up` when they apply. Its form's **Controller** tab has **Run the controller**, **Machine**
    (a machine that is offline now shows `(offline)`), **Instructions**, **Summary time** and
    **Summary now**. **Root controller** under **Feed** shows **Set up…** until it is set up, then
    its state mark; its menu has **Edit…**, **Rename session…** and **Turn off**; its dialog can't be saved without a

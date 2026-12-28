@@ -64,8 +64,11 @@ has a colour and, per machine, a folder.
   yet, Save says so under that field (`… doesn't exist on Laptop: it will be created`) and turns
   into **Create folder and save**, which creates it there, with any missing parent folders.
   Change the field and the offer goes away. A machine with an older Vilicus answers `Folder
-  not found` instead. A project's **⋯** menu has Edit (the same form) and Remove (its sessions
-  keep running).
+  not found` instead. A project's **⋯** menu has Edit and Remove (its sessions
+  keep running). Edit is the same form with three tabs: **General**, **Controller** and
+  **Schedules** (see [agents](agents.md)). One **Save** covers all of them. If something is
+  wrong, nothing is saved: the tab with the first problem opens, and every tab and field that
+  has one is marked until it is fixed.
 - **+** on a project's header starts a session: name it if you like, choose the machine and the
   command (default `claude`). It offers only the machines that have a folder for the project and
   are online with a helper that supports projects; the form shows a choice when there is more
