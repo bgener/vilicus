@@ -65,7 +65,8 @@ provider's permission prompts **skipped** (`--dangerously-skip-permissions`, and
 permissions** in the new-session form or the controller settings to keep the provider's own approvals.
 Controllers can start, rename and type into sessions of their project through `vilicus mcp`;
 the root controller can rename any project's sessions, and a worker only itself and the sessions
-it started.
+it started. A project controller can rename its own project, the root controller any project;
+workers can't.
 See [agents](agents.md).
 
 ## What is stored

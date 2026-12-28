@@ -14,6 +14,7 @@ come first; this is how to pick a tool.
 | Start a worker on a piece of work | `start_session` |
 | Prompt a worker that already exists | `send` |
 | Rename a session of the project, or your own | `rename_session` |
+| Rename the project itself | `rename_project` |
 | End a session that is no longer needed | `end_session` |
 | Repeat one instruction in one running worker on this machine | `set_task_repeat` |
 | Keep recurring work that outlives a worker | `list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule` |
@@ -41,6 +42,10 @@ again, so you don't start it twice.
 A session's name is what the user sees in the list. `rename_session` without an `id` renames your
 own; an empty `name` goes back to the program's title. You stay the controller whatever your name
 is. Names don't have to be unique, so tell sessions apart by `id`. A new name doesn't reset a limit.
+
+`rename_project` gives the project a new name on every connected machine. You keep running, with
+your conversation, instructions, schedules and limits. Tell the user about machines it lists as
+failed or offline: the project keeps its old name there.
 
 ## Limits
 

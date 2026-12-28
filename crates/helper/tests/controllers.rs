@@ -2040,6 +2040,88 @@ fn a_late_controller_is_waited_for_not_doubled() {
 }
 
 #[test]
+fn a_renamed_projects_controller_goes_on_after_a_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let pipe = channel::scratch_pipe_name("controllers-renamed");
+    let claude = ClaudeConfig {
+        command_override: Some("Start-Sleep 600".into()),
+        ..ClaudeConfig::new(
+            temp.path().join("claude"),
+            channel::scratch_pipe_name("hooks"),
+            PathBuf::from(FAKE),
+        )
+    };
+    let config = || HubConfig {
+        token: TOKEN.into(),
+        hostname: "test-host".into(),
+        shell: default_shell(),
+        hosts: vilicus_helper::hosts::HostsConfig {
+            pipe: pipe.clone(),
+            markers: Some(temp.path().join("hosts")),
+            launcher: vilicus_helper::hosts::HostLauncher::InProcess,
+        },
+        claude: Some(claude.clone()),
+        projects_file: Some(temp.path().join("projects.toml")),
+        controllers_file: Some(temp.path().join("controllers.toml")),
+        controller_timing: timing(Duration::from_secs(600)),
+        clock: Some(Arc::new(TestClock::new(SUNDAY_NOON))),
+        ..Default::default()
+    };
+    let folder = temp.path().join("Acme");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = |name: &str| ProjectInfo {
+        description: String::new(),
+        name: name.into(),
+        color: "#7C6CF2".into(),
+        folder: folder.to_string_lossy().into_owned(),
+        direnv: false,
+    };
+    let first = TestHub::new(config());
+    first.wait_for_hosts(Duration::ZERO);
+    first.set_project(project("Acme"), None).unwrap();
+    first.set_controller(acme(true, "Carry on.")).unwrap();
+    let id = until(TIMEOUT, "the controller", || {
+        first.controllers().first().and_then(|c| c.session)
+    });
+    first
+        .set_project(project("Globex"), Some("Acme".into()))
+        .unwrap();
+    first.shutdown();
+
+    // The next background part finds the same session under the new name, and starts no other.
+    let second = TestHub::new(config());
+    assert_eq!(second.wait_for_hosts(Duration::from_secs(5)), (1, 1));
+    std::thread::sleep(Duration::from_secs(1));
+    let only = |name: &str| {
+        let controllers = second.controllers();
+        let [one] = &controllers[..] else {
+            panic!("not one controller: {controllers:?}");
+        };
+        assert_eq!(one.settings.project.as_deref(), Some(name));
+        assert!(one.settings.on);
+        assert_eq!(one.settings.instructions, "Carry on.");
+        assert_eq!(one.session, Some(id));
+        let sessions = second.list();
+        assert_eq!(sessions.len(), 1, "a second controller was started");
+        assert_eq!(sessions[0].id, id);
+        assert_eq!(sessions[0].project.as_deref(), Some(name));
+    };
+    only("Globex");
+    // It can still be renamed: its tools are known to follow the name.
+    second
+        .set_project(project("Initech"), Some("Globex".into()))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    only("Initech");
+    second
+        .set_controller(ControllerSettings {
+            project: Some("Initech".into()),
+            ..acme(false, "Carry on.")
+        })
+        .unwrap();
+}
+
+#[test]
 fn turning_it_off_ends_the_controller() {
     let rig = Rig::new("", timing(Duration::from_secs(600)));
     rig.hub.set_controller(acme(true, "Carry on.")).unwrap();
@@ -2885,40 +2967,96 @@ async fn a_controllers_window_asks_for_a_summary_and_allowances() {
     assert_eq!(ask(&mut old, start(7), 7).await, Err(NO_FEATURE.into()));
 }
 
-#[test]
-fn a_project_whose_controller_is_on_here_keeps_its_name() {
-    let rig = Rig::new("", timing(Duration::from_secs(600)));
-    rig.hub.set_controller(acme(true, "Carry on.")).unwrap();
-    let named = |name: &str| ProjectInfo {
+/// Renames the rig's project `from` to `to`, keeping its folder.
+fn rename(rig: &Rig, from: &str, to: &str) -> Result<ProjectInfo, String> {
+    let project = ProjectInfo {
         description: String::new(),
-        name: name.into(),
+        name: to.into(),
         color: "#7C6CF2".into(),
         folder: rig.acme_folder().to_string_lossy().into_owned(),
         direnv: false,
     };
-    // Its settings, claim and session would stay with the old name.
-    assert_eq!(
-        rig.hub.set_project(named("Acme Corp"), Some("Acme".into())),
-        Err("Turn its controller off first".into())
-    );
-    assert_eq!(rig.hub.projects()[0].name, "Acme");
-    // The same name (by key), or a change of colour, is no rename.
-    rig.hub
-        .set_project(named("ACME"), Some("Acme".into()))
-        .unwrap();
-    let recoloured = ProjectInfo {
-        color: "#3366CC".into(),
-        ..named("ACME")
+    rig.hub.set_project(project, Some(from.into()))
+}
+
+#[test]
+fn a_project_is_renamed_while_its_controller_runs() {
+    let rig = Rig::new("", timing(Duration::from_secs(600)));
+    rig.hub.set_controller(acme(true, "Carry on.")).unwrap();
+    let id = rig.started(Some("Acme"), None, TIMEOUT);
+    state_until(&rig.hub, id, ClaudeState::Idle);
+    let turns = |project: &str| rig.hub.turns(Some(project), Some(id), None);
+    // By case, to another name, and back to the first: each time it is told the name.
+    let mut from = "Acme";
+    for to in ["ACME", "Globex", "Acme"] {
+        rename(&rig, from, to).unwrap();
+        let told = format!("Your project {from} is called {to} now.");
+        until(TIMEOUT, "the new name told", || {
+            let sessions = turns(to);
+            let prompts = sessions.iter().flat_map(|s| &s.turns);
+            prompts
+                .map(|t| t.prompt.clone())
+                .find(|prompt| prompt.contains(&told))
+        });
+        state_until(&rig.hub, id, ClaudeState::Idle);
+        // Many checks of the supervisor later the same session runs, alone.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(rig.controller(Some(to)).session, Some(id));
+        assert_eq!(rig.hub.controllers().len(), 1);
+        assert_eq!(rig.hub.list().len(), 1, "no second controller");
+        assert_eq!(listed(&rig.hub, id).unwrap().project.as_deref(), Some(to));
+        let role = std::fs::read_to_string(rig.start_file(id, "md")).unwrap();
+        assert!(role.contains(&format!("You are the {to} controller")));
+        assert!(role.contains("Carry on."));
+        from = to;
+    }
+    // One that ends is started again under the new name.
+    rename(&rig, "Acme", "Globex").unwrap();
+    until(TIMEOUT, "the last name told", || {
+        let sessions = turns("Globex");
+        (sessions.iter().flat_map(|s| &s.turns).count() >= 4).then_some(())
+    });
+    state_until(&rig.hub, id, ClaudeState::Idle);
+    assert!(rig.hub.write(id, b"/exit\r".to_vec()));
+    let next = rig.started(Some("Globex"), Some(id), TIMEOUT);
+    let role = std::fs::read_to_string(rig.start_file(next, "md")).unwrap();
+    assert!(role.contains("You are the Globex controller"));
+}
+
+#[test]
+fn renaming_a_project_gives_its_controller_no_restarts_back() {
+    let rig = Rig::new("--fake-die-after 0", timing(Duration::from_secs(60)));
+    rig.hub.set_controller(acme(true, "Carry on.")).unwrap();
+    // Renamed again and again while it keeps ending.
+    let names = ["Acme", "Globex"];
+    let mut at = 0;
+    until(TIMEOUT, "giving up", || {
+        if rig.controller(Some(names[at % 2])).gave_up {
+            return Some(());
+        }
+        rename(&rig, names[at % 2], names[(at + 1) % 2]).unwrap();
+        at += 1;
+        None
+    });
+    let name = names[at % 2];
+    assert!(at > 1, "never renamed");
+    // The first start and 3 restarts, as without a rename.
+    assert_eq!(rig.hub.turns(Some(name), None, None).len(), 4);
+    // Its note is still found under the new name, and closed once the setting changes.
+    until(TIMEOUT, "the note", || {
+        (vilicus_notes(&rig.hub).iter())
+            .any(|e| e.needs_you == Some(NeedsYouState::Open))
+            .then_some(())
+    });
+    let other = names[(at + 1) % 2];
+    rename(&rig, name, other).unwrap();
+    assert!(rig.controller(Some(other)).gave_up);
+    let off = ControllerSettings {
+        project: Some(other.into()),
+        ..acme(false, "Carry on.")
     };
-    rig.hub
-        .set_project(recoloured, Some("ACME".into()))
-        .unwrap();
-    // Off, it can be renamed.
-    rig.hub.set_controller(acme(false, "Carry on.")).unwrap();
-    rig.hub
-        .set_project(named("Acme Corp"), Some("ACME".into()))
-        .unwrap();
-    assert_eq!(rig.hub.projects()[0].name, "Acme Corp");
+    rig.hub.set_controller(off).unwrap();
+    assert!((vilicus_notes(&rig.hub).iter()).all(|e| e.needs_you != Some(NeedsYouState::Open)));
 }
 
 #[test]

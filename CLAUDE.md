@@ -115,7 +115,7 @@ release build of the app takes ~1 min (ARM64 native).
   `project_folders` and gave a request id; every other client keeps getting `Folder not found:
   …` (the helper echoes `project_folders` in `auth_ok` only when announced). `create_folder:
   true` makes `Projects::store` run `create_dir_all` after every other check (name, colour, full
-  path, duplicate name, the controller-on rename refusal), so a refused save creates nothing; a
+  path, duplicate name, a refused rename), so a refused save creates nothing; a
   path that is a file is still `Folder not found`. The window sends it only for the exact path
   a machine reported missing; the controllers' MCP tools never do.
 - **direnv on Windows:** Git Bash renames `Path`, `SystemRoot`, `ComSpec`, `windir`,
@@ -470,11 +470,24 @@ release build of the app takes ~1 min (ARM64 native).
     machine that lists it as a member, else refused. An older build on the away machine
     ignores the claim and keeps running it; a machine starting up runs its controllers until
     its links bring the claim.
-  - **Renaming a project** whose controller is on here is refused (`Turn its controller off
-    first`), but for a change of case: its claim and session go by the name's key. Off, its row in
-    `controllers.toml` moves with it (`Controllers::rename`, run from `Projects::store_with` just
-    before `projects.toml` is written, and undone if that fails). A row already under the new
-    name takes the old one. Claims aren't touched: an off setting claims nothing.
+  - **Renaming a project** (`Hub::set_project`) moves its controller's row in `controllers.toml`
+    (`Controllers::rename`, run from `Projects::store_with` just before `projects.toml` is
+    written, and undone if that fails). A row already under the new name takes the old one, but
+    a rename onto a controller that is on, here or by another machine's claim, is refused.
+    - Off, no claim changes: an off setting claims nothing.
+    - On, the same session goes on. The setting gets a newer rev, this machine claims the new
+      name and gives up the old one (`on: false`). Its role file is rewritten with the setting:
+      the supervisor restarts a controller whose file differs. Its restart counts
+      (`take_renames`), today's caps and feed entries follow, and it is told the name.
+    - Locks, in this order: `supervising` (the supervisor holds it through each check, else it
+      would start a second controller), `renamed` (a start holds it until its session is listed,
+      so a session still in direnv gets the new name), `projects`, `controllers`.
+    - The controller's `vilicus mcp` keeps its first `--project` name on its command line and
+      takes the current one from its session's label (`tools::controlled_project`).
+      `Record::follows_rename` marks sessions started by a build that does; a rename is refused
+      while another controller runs, but for a change of case.
+    - Each machine renames only its own copy. MCP's `rename_project` asks the controller's machine
+      first and alone, then the others. Older helpers refuse while their controller is on.
   - **Folder trust:** `--dangerously-skip-permissions` does not skip Claude Code's folder-trust
     question; a session sits at it and shows as stuck at start (60 s).
   - **Senders' tags in messages:** an agent trusts a message by its tag, so no other text may
