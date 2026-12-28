@@ -211,10 +211,10 @@ fn label(ui: &Ui, schedule: &PromptSchedule) -> String {
 }
 
 fn session_label(ui: &Ui, session: &SessionInfo) -> String {
-    let task = session.task.as_deref().unwrap_or(&session.title);
+    let name = session.name().unwrap_or(&session.title);
     format!(
         "{} · {}",
-        privacy::text(ui.ctx(), task),
+        privacy::text(ui.ctx(), name),
         &session.id.to_string()[..8]
     )
 }
@@ -281,7 +281,7 @@ fn target_editor(
         });
     if let ScheduleTarget::NewSession { task, provider } = target {
         ui.horizontal(|ui| {
-            ui.label("Task");
+            ui.label("Session name");
             privacy::edit(ui, task, |v| {
                 TextEdit::singleline(v)
                     .hint_text("PR reviews")
@@ -323,6 +323,6 @@ fn target_editor(
         }
     }
     ui.label(dim(
-        "The daily limit is 3 session starts per task and 10 per project.",
+        "The daily limit is 3 session starts per session name and 10 per project.",
     ));
 }

@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use vilicus_client::{
     ConnState, Outcome,
     automation::{AutomationAction, REQUEST_LIMIT, Suggestion},
+    session_name,
 };
 
 use super::{ToolResult, done, tool, unexpected, unless_paused};
@@ -72,7 +73,7 @@ pub(super) async fn read(server: &Server, project: &str) -> Result<ToolResult, S
     requests.sort_by_key(|(r, _)| (r.asked_at, r.session));
     let skip = requests.len().saturating_sub(REQUEST_LIMIT);
     let requests: Vec<_> = requests.into_iter().skip(skip).map(|(r, machine)| json!({
-        "machine":machine, "session":r.session, "task":r.task, "asked_at":r.asked_at, "prompt":r.prompt,
+        "machine":machine, "session":r.session, "name":session_name(r.task.as_deref()), "task":r.task, "asked_at":r.asked_at, "prompt":r.prompt,
     })).collect();
     Ok(ToolResult::json(
         &json!({"requests":requests, "omitted_requests":omitted + skip,

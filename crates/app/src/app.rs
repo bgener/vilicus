@@ -617,25 +617,12 @@ impl App {
     }
 
     /// Sends a session menu's change; a failure shows at its machine.
-    fn session_action(&mut self, change: SessionAction, tree: &Tree, machines: &[MachineView]) {
+    fn session_action(&mut self, change: SessionAction) {
         let Some(client) = &self.client else { return };
-        match change {
-            SessionAction::RenameTask { project, task, to } => {
-                let Some(node) = project_form::task_of(tree, &project, &task) else {
-                    return;
-                };
-                for (m, id) in project_form::rename_ops(node, machines) {
-                    let request = client.set_task(m, id, &to);
-                    let what = format!("Couldn't rename task {task}");
-                    self.projects.track(m, request, what);
-                }
-            }
-            SessionAction::MoveTo { machine, id, task } => {
-                let request = client.set_task(machine, id, &task);
-                let what = format!("Couldn't move the session to task {task}");
-                self.projects.track(machine, request, what);
-            }
-        }
+        let SessionAction::Rename { machine, id, name } = change;
+        let request = client.set_task(machine, id, &name);
+        self.projects
+            .track(machine, request, "Couldn't rename the session".into());
     }
 
     /// The project form and the Remove question, over the window; sends what they ask for.
@@ -1056,14 +1043,13 @@ impl SidebarAction {
             Self::Close(..) => "sidebar.close",
             Self::SelectFeed => "sidebar.select_feed",
             Self::Shell { .. } => "sidebar.shell",
-            Self::StartTask { .. } => "sidebar.start_task",
+            Self::StartSession { .. } => "sidebar.start_session",
             Self::Reload => "sidebar.reload",
             Self::Performance => "sidebar.performance",
             Self::Restart => "sidebar.restart",
             Self::Project(ProjectAction::Open(..)) => "project.open",
             Self::Project(ProjectAction::Remove(..)) => "project.remove",
-            Self::Session(SessionAction::RenameTask { .. }) => "session.rename_task",
-            Self::Session(SessionAction::MoveTo { .. }) => "session.move_to",
+            Self::Session(SessionAction::Rename { .. }) => "session.rename",
             Self::Discover => "sidebar.discover",
             Self::AskToJoin(..) => "sidebar.ask_to_join",
             Self::ConfirmJoin => "sidebar.confirm_join",
@@ -1382,23 +1368,23 @@ impl App {
                     client.spawn(machine, &command, cwd.as_deref(), cols, rows);
                 }
             }
-            Some(SidebarAction::StartTask {
+            Some(SidebarAction::StartSession {
                 machine,
                 project,
-                task,
+                name,
                 launch,
                 form,
             }) => {
                 if let Some(client) = &self.client {
                     let request = match launch {
-                        crate::sidebar::TaskLaunch::Claude(spawn) => {
-                            client.spawn_claude(machine, &project, &task, spawn, cols, rows)
+                        crate::sidebar::Launch::Claude(spawn) => {
+                            client.spawn_claude(machine, &project, &name, spawn, cols, rows)
                         }
-                        crate::sidebar::TaskLaunch::Codex(spawn) => {
-                            client.spawn_codex(machine, &project, &task, spawn, cols, rows)
+                        crate::sidebar::Launch::Codex(spawn) => {
+                            client.spawn_codex(machine, &project, &name, spawn, cols, rows)
                         }
-                        crate::sidebar::TaskLaunch::Command(command) => {
-                            client.spawn_task(machine, &project, &task, &command, cols, rows)
+                        crate::sidebar::Launch::Command(command) => {
+                            client.spawn_task(machine, &project, &name, &command, cols, rows)
                         }
                     };
                     // The form shows "Starting…" until `take_answers` finds the outcome.
@@ -1480,7 +1466,7 @@ impl App {
             Some(SidebarAction::Project(ProjectAction::Remove(key))) => {
                 self.projects.remove = Some(key);
             }
-            Some(SidebarAction::Session(change)) => self.session_action(change, &tree, &machines),
+            Some(SidebarAction::Session(change)) => self.session_action(change),
             Some(SidebarAction::Discover) => {
                 if let Some(client) = &self.client {
                     let request = client.discover(0);
@@ -1560,7 +1546,7 @@ impl App {
                 .show(ui, |ui| {
                     let project = sel.info.as_ref().and_then(|i| {
                         let name = i.project.as_deref()?;
-                        Some((name, i.task.as_deref().unwrap_or(tree::UNTITLED)))
+                        Some((name, i.name().unwrap_or_default()))
                     });
                     // The colour comes from the merged tree: a grey group has none.
                     let stripe = project.and_then(|(name, _)| {

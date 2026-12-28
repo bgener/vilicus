@@ -94,3 +94,66 @@ async fn sessions_survive_a_restart_of_the_background_part() {
     );
     assert_eq!(second.end_all(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renamed_session_keeps_its_name_over_a_restart_and_only_that_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let hosts = HostsConfig {
+        pipe: channel::scratch_pipe_name("restart-names"),
+        markers: Some(temp.path().join("hosts")),
+        launcher: HostLauncher::InProcess,
+    };
+    let config = || HubConfig {
+        token: TOKEN.into(),
+        hostname: "test-host".into(),
+        shell: default_shell(),
+        hosts: hosts.clone(),
+        ..Default::default()
+    };
+    let first = TestHub::new(config());
+    first
+        .set_project(
+            vilicus_protocol::ProjectInfo {
+                description: String::new(),
+                name: "Acme".into(),
+                color: "#7C6CF2".into(),
+                folder: temp.path().to_string_lossy().into_owned(),
+                direnv: false,
+            },
+            None,
+        )
+        .unwrap();
+    let start = || {
+        first
+            .spawn(vilicus_helper::hub::SpawnRequest {
+                command: "Start-Sleep 600".into(),
+                cols: 100,
+                rows: 30,
+                project: Some("Acme".into()),
+                task: Some("Review".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    };
+    // Two of one name; one gets another, one of a third loses its name.
+    let (kept, renamed, cleared) = (start(), start(), start());
+    first.set_task(renamed, "Release notes").unwrap();
+    first
+        .set_task(cleared, vilicus_protocol::UNNAMED_SESSION)
+        .unwrap();
+    first.shutdown();
+
+    let second = TestHub::new(config());
+    assert_eq!(second.wait_for_hosts(Duration::from_secs(5)), (3, 3));
+    let listed = second.list();
+    let name = |id| {
+        let s = listed.iter().find(|s| s.id == id).expect("listed again");
+        assert_eq!(s.project.as_deref(), Some("Acme"));
+        s.name()
+    };
+    assert_eq!(name(kept), Some("Review"));
+    assert_eq!(name(renamed), Some("Release notes"));
+    assert_eq!(name(cleared), None);
+    assert_eq!(second.end_all(), 3);
+}

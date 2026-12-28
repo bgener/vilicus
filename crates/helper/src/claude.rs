@@ -1584,6 +1584,8 @@ pub(crate) struct ControllerRecord {
     /// `Controller` or `Root`.
     pub role: ClaudeRole,
     pub project: Option<String>,
+    /// Its session's name.
+    pub task: Option<String>,
     pub state: ClaudeState,
     pub started_at: u64,
     /// When its state last changed (for `Ended`: when it ended).
@@ -2547,6 +2549,7 @@ impl Claude {
                 id: r.id,
                 role: r.role,
                 project: r.project.clone(),
+                task: r.task.clone(),
                 state: r.state,
                 started_at: r.started_at,
                 changed_at: r.changed_at,

@@ -51,7 +51,23 @@ el("reviewed").onclick = logged("review", () => {
   remember("interrupted." + activeId, "");
   el("interrupted").hidden = true;
 });
-const sessionName = (s) => s.task || s.title || s.command || "Shell";
+// A session's own name; "." stands for a session without one.
+const ownName = (s) => {
+  const name = (s.task || "").trim();
+  return name === "." ? "" : name;
+};
+const sessionName = (s) => ownName(s) || s.title || s.command || "Shell";
+// In the list, with its title behind it when another session of its project has its name.
+const listName = (s, all) => {
+  const project = (x) => (x.project || "").trim().toLowerCase();
+  const name = ownName(s);
+  const twin =
+    name &&
+    all.some(
+      (x) => x !== s && ownName(x) === name && project(x) === project(s),
+    );
+  return twin && s.title ? name + " · " + s.title : sessionName(s);
+};
 const selected = () =>
   location.hash.startsWith("#session/") ? location.hash.slice(9) : null;
 
@@ -123,6 +139,7 @@ function list() {
   listSignature = signature;
   const groups = document.createDocumentFragment();
   const projects = new Map();
+  const all = machines.flatMap((machine) => machine.sessions);
   let total = 0;
   for (const machine of machines) {
     const group = node("section", "", "machine");
@@ -160,7 +177,7 @@ function list() {
             (byProject ? machine.name : s.project || s.cwd || machine.name),
         ),
       );
-      b.append(node("strong", sessionName(s)), details);
+      b.append(node("strong", listName(s, all)), details);
       b.onclick = logged("select_session", () => {
         location.hash = "session/" + s.id;
       });

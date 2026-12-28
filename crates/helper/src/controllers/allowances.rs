@@ -1,8 +1,8 @@
 //! The caps on what controllers do, asked for before each start and tell ([`allow`]) and counted
 //! by the background part of the controller's machine in `<claude dir>\allowances.json`, so that
 //! they hold across restarts:
-//! - **Starts** of sessions by a project's controller: at most 3 per task name (compared like
-//!   task names) and 10 per project on one local date; only today's are kept.
+//! - **Starts** of sessions by a project's controller: at most 3 per session name (compared like
+//!   project names) and 10 per project on one local date; only today's are kept.
 //! - **Tells** from one controller to another (`tell_root`, `tell_controller`): at most 10 within
 //!   a rolling hour for each (from, to).
 //!
@@ -27,7 +27,7 @@ use crate::{
     projects::{check_name, key},
 };
 
-/// Starts of one task name per project and local date.
+/// Starts of one session name per project and local date.
 const STARTS_PER_TASK: usize = 3;
 /// Starts per project and local date.
 const STARTS_PER_PROJECT: usize = 10;
@@ -228,7 +228,7 @@ pub(crate) fn allow(hub: &Hub, what: Allowance) -> Result<(), String> {
     let granted = match &what {
         Allowance::Start { project, task } => {
             let project = check_name("Project", project)?;
-            let task = check_name("Task", task)?;
+            let task = check_name("Session", task)?;
             let today = clock.local(now).day();
             let name = name_here(hub, &project);
             store.start(&key(&project), &key(&task), &name, &today)

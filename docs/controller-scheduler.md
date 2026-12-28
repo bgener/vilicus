@@ -8,7 +8,7 @@ helper keeps time while the desktop window is closed.
 A project schedule defaults to **New session (project settings)**. The helper sends the saved
 prompt directly to a fresh worker using the project controller's provider.
 Existing **This controller** project schedules work this way after the hosting helper updates.
-Choose an existing worker to reuse its session, or **New session each run** to specify a task
+Choose an existing worker to reuse its session, or **New session each run** to specify a session
 name and provider.
 
 When a schedule starts a new Codex worker, Vilicus skips the startup update check so
@@ -20,7 +20,7 @@ Claude with `--dangerously-skip-permissions`; for Codex it bypasses approvals an
 Untick it to use the provider's configured permissions. A schedule saved before this option
 existed keeps its previous behaviour until you change it: **New session each run** skips
 permissions, and the project default follows the controller's own permission setting.
-Each start counts toward the controller's daily allowance of three per task and ten per project.
+Each start counts toward the controller's daily allowance of three per session name and ten per project.
 Fresh workers close after completing their queued work. A worker selected as a schedule's
 destination stays open for the next run. Completed turns are available through `read_session`.
 The root scheduler sends prompts to the root controller, which can coordinate work across projects.

@@ -64,8 +64,8 @@ pub(super) fn tools() -> Vec<Value> {
         tool(
             "list_sessions",
             "A project's sessions on every machine (without a project, every project's, each \
-             with its project): id, machine, task, provider, role and state (null for a plain \
-             session), stuck at start, when the state changed (unix ms), completed turns, the \
+             with its project): id, machine, name (null for one without; `task` is the same label \
+             under its old name), provider, role and state (null for a plain session), stuck at start, when the state changed (unix ms), completed turns, the \
              start of the last reply, its controller's messages it took in a row, and the \
              previews of the messages waiting to be typed into it.",
             json!({"project": string("The project; default: every project")}),
@@ -84,6 +84,7 @@ pub(super) fn tools() -> Vec<Value> {
             }),
             &["project"],
         ),
+        super::rename_session_tool("Your own session, or any session of any project."),
         tool(
             "read_feed",
             "The feed entries of a project from every machine (without a project, every entry: \
@@ -99,12 +100,14 @@ pub(super) fn tools() -> Vec<Value> {
             "post",
             "Posts an entry of yours (about no project) to the feed. A needs_you entry waits \
              for the user's answer, which is typed into you.",
-            json!({
-                "kind": post_kind_schema(),
-                "text": string("The entry, 1 to 500 characters"),
-                "task": string("The task it is about"),
-                "links": links_schema(),
-            }),
+            project::with_name(
+                "The name of the session or work it is about",
+                json!({
+                    "kind": post_kind_schema(),
+                    "text": string("The entry, 1 to 500 characters"),
+                    "links": links_schema(),
+                }),
+            ),
             &["kind", "text"],
         ),
         super::diagnostics_tool(false),
@@ -136,6 +139,7 @@ pub(super) async fn call(server: &Server, name: &str, args: &Value) -> Result<To
         "tell_controller" => tell_controller(server, &project_arg(args)?, args).await,
         "list_sessions" => project::list_sessions(server, optional_project(args)?.as_deref()).await,
         "read_session" => project::read_session(server, &project_arg(args)?, args).await,
+        "rename_session" => project::rename_session(server, None, args).await,
         "read_feed" => project::read_feed(server, optional_project(args)?.as_deref(), args).await,
         "post" => project::post(server, None, args, None).await,
         _ => Err(format!("Unknown tool: {name}")),
